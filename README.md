@@ -4,12 +4,13 @@ Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
 Command Code, Mistral, and OpenDesign usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.15.0** (`ai-usage --version`).
+Current release: **1.16.0** (`ai-usage --version`).
 
 Every usage meter except Mistral's and OpenDesign's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
 required, because OMP meters those same subscriptions from its auth store.
-Mistral has no usage API, so its meter is a ledger of what OMP spent (see
+Mistral's spend is a ledger of what OMP spent, metered against the API budget
+and Vibe allowance that Mistral's billing API reports (see
 [Mistral spend](#mistral-spend)).
 OpenDesign's API keys cannot read their quota, so the chip signs in to each
 OpenDesign account with the official `vela` CLI and reads the Coding Plan from
@@ -33,7 +34,7 @@ for Mistral, OMP's transcripts, and for OpenDesign, its account API), and the ch
 | `g` | Google | Gemini weekly + 5-hour, shared Claude & GPT pools, hottest account | `omp usage --provider google-antigravity --json` |
 | `A` | Anthropic | One meter per account, filled to its binding window: 5-hour, weekly 7-day, or a per-model weekly cap (e.g. Fable) | `omp usage --provider anthropic --json` |
 | `⌘` | Command Code | Weekly + 5-hour credit windows, hottest account, credit balance across accounts | `omp usage --provider commandcode --json` |
-| `ⓜ` | Mistral | Month-to-date spend (USD, OMP catalog prices); optional monthly budget meter, full when the key OMP uses is exhausted | OMP session transcripts + `models.yml` / auth store (no usage API); key verdicts from `omp-mistral-key --check` |
+| `ⓜ` | Mistral | API budget meter, Vibe allowance meter, month-to-date spend (USD, OMP catalog prices); without billing data, an optional monthly budget meter, full when the key OMP uses is exhausted | OMP session transcripts + `models.yml` / auth store; key verdicts and billing (`/v1/billing/budget`, `/v1/billing/subscription`) from `omp-mistral-key --check` |
 | `◇` | OpenDesign | One meter per account, filled to its binding Coding Plan window (5-hour or weekly credits); wallet balance | `ai-usage login amr` (`vela login`) + `amr-api.open-design.ai` billing preflight |
 
 Missing data is never invented: a window the provider did not answer renders as
@@ -88,10 +89,11 @@ is a no-op because the credentials live in OMP's auth store.
 
 ### Mistral spend
 
-Mistral API keys cannot read their own spend or limits: `/v1` has no usage or
-billing route (`/v1/usage`, `/v1/billing`, … answer 404), chat responses carry
-only per-minute rate-limit headers, and the console's monthly usage sits behind
-a browser session. Spend is therefore a ledger of what OMP spent.
+Mistral API keys cannot read their own spend: `/v1` has no usage route, chat
+responses carry only per-minute rate-limit headers, and the console's per-model
+usage sits behind a browser session. Spend is therefore a ledger of what OMP
+spent. Mistral's billing API does report how much of each monthly budget is
+used (see below), but not what it was spent on.
 
 Mistral bills per calendar month, so the chip meters what OMP spent this UTC
 month: the probe sums `usage.cost.total` (OMP's catalog price estimate, in USD)
@@ -134,6 +136,32 @@ regardless of the ledger figure, with or without a budget set, the reason reads
 lists each key by slot, role (primary or fallback), and last four characters
 with its verdict; an exhausted key reads 100%. Without the resolver or its
 record the meter is the ledger alone.
+
+#### API budget and Vibe allowance
+
+Mistral bills an organization's API use and its Vibe use (the official
+`vibe` client) against two separate monthly budgets, so a key whose API budget
+is spent (HTTP 402 on chat requests) can still serve through Vibe. With
+`omp-mistral-key --check`, the resolver also reads
+`GET /v1/billing/subscription` (plan) and `GET /v1/billing/budget` (`api_budget`
+and `vibe_budget`: used percentage, budget in USD, reset date) for each key —
+the same endpoints official Vibe reads — and records them in each key's
+`billing`, with a `vibe_status` of `ok`, `exhausted`, or `unknown`. When that
+record is present:
+
+- The `monthly` window becomes **API budget**: Mistral's used percentage (it
+  wins over the ledger estimate and `AI_USAGE_MISTRAL_MONTHLY_BUDGET`), the
+  ledger spend against the API budget, and Mistral's reset date.
+- A second window, **Vibe allowance** (`vibe-monthly`), meters the Vibe
+  budget. The key in use supplies both, else the first key that has them.
+- The chip reads `ⓜ <API meter> <Vibe meter> $1.10`. Warning and critical
+  colors still follow the API meter.
+- Key rows show both verdicts, e.g. `API exhausted · Vibe ok · in use`.
+- The plan shows Mistral's plan name, e.g. `EDU · OMP ledger`.
+- When the API budget of the key in use is spent but a key is still Vibe-ok,
+  the reason stays `budget_exhausted` and the tooltip says the API budget is
+  spent (HTTP 402) while the official Vibe client still serves, with the Vibe
+  allowance's used percentage and reset date.
 
 Limits: requests made outside OMP are not seen, and the cost is OMP's price
 estimate, not Mistral's invoice. Right-click is a no-op.

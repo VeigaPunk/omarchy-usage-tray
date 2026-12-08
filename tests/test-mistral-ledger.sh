@@ -172,6 +172,109 @@ out="$("$BIN" probe mistral)"
 check_keys none none || fail "exhausted fallback key"
 "$BIN" waybar | jq -e '.class | index("critical") | not' >/dev/null || fail "exhausted fallback chip is critical"
 
+# --- billing API: spent API budget, Vibe allowance still serving --------------
+
+# billing_status <slot 2 vibe_status> [slot 1 billing JSON]: both keys API
+# exhausted, slot 1 in use; billing as omp-mistral-key --check records it.
+billing_status() {
+  python3 - "$KEY_STATUS" "$NOW_S" "$1" "${2-}" <<'PY'
+import json, sys
+path, now, vibe2, billing1 = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+reset = "2099-01-01T00:00:00Z"
+def billing(vibe_pct):
+    return {
+        "plan": "EDU",
+        "api": {"used_pct": 100.0, "budget_usd": 15.0, "currency": "USD", "resets_at": reset, "payg": False},
+        "vibe": {"used_pct": vibe_pct, "budget_usd": 150.0, "currency": "USD", "resets_at": reset, "payg": False},
+        "checked_at": now,
+    }
+keys = []
+for slot, role, suffix, vibe in ((1, "primary", "aaaa", "ok"), (2, "fallback", "bbbb", vibe2)):
+    keys.append({"slot": slot, "role": role, "suffix": suffix, "status": "exhausted", "http": 402,
+                 "checked_at": now, "billing": billing(0.131998072 if vibe == "ok" else 100.0), "vibe_status": vibe})
+if billing1:
+    keys[0]["billing"] = json.loads(billing1)
+    keys[0]["vibe_status"] = "unknown" if keys[0]["billing"] is None else "exhausted"
+json.dump({"checked_at": now, "active_slot": 1, "keys": keys}, open(path, "w"))
+PY
+}
+
+billing_status ok
+export AI_USAGE_MISTRAL_MONTHLY_BUDGET=4
+out="$("$BIN" probe mistral)"
+[[ "$out" == 'mistral ok budget_exhausted monthly=100 spent=$1.10 vibe-monthly=0.132' ]] || fail "billing probe printed: $out"
+unset AI_USAGE_MISTRAL_MONTHLY_BUDGET
+python3 - "$AI_USAGE_CACHE" <<'PY' || fail "billing record"
+import json, sys
+rec = json.load(open(sys.argv[1]))["providers"]["mistral"]
+assert rec["plan"] == "EDU · OMP ledger", rec["plan"]
+month, vibe = rec["windows"]
+assert month["kind"] == "monthly" and month["label"] == "API budget" and month["used_pct"] == 100, month
+assert month["resets_at"] == "2099-01-01T00:00:00Z", month
+# Billing wins over AI_USAGE_MISTRAL_MONTHLY_BUDGET for the ceiling.
+assert month["extra"] == {"spent_usd": 1.1, "budget_usd": 15.0}, month
+assert vibe["kind"] == "vibe-monthly" and vibe["label"] == "Vibe allowance", vibe
+assert abs(vibe["used_pct"] - 0.132) < 1e-3 and vibe["extra"] == {"budget_usd": 150.0}, vibe
+labels = {row["slot"]: row["label"] for row in rec["account_usage"]}
+assert labels == {1: "API exhausted · Vibe ok · in use", 2: "API exhausted · Vibe ok"}, labels
+assert all(row["used_pct"] == 100 for row in rec["account_usage"]), rec["account_usage"]
+PY
+payload="$("$BIN" waybar)"
+text="$(printf '%s' "$payload" | jq -r .text)"
+[[ "$text" == ⓜ*' $1.10' ]] || fail "billing chip lacks the spend: $text"
+python3 - "$text" <<'PY' || fail "billing chip lacks two meters: $text"
+import re, sys
+# Each meter opens with the gray track: API meter full, Vibe meter (0.13%) an
+# empty track, then the spend.
+meters = re.findall(r"<span bgcolor='#3a3a3a'>(.*?)</span>(?= |$)", sys.argv[1])
+assert len(meters) == 2, meters
+assert "bgcolor" in meters[0] and "bgcolor" not in meters[1], meters
+PY
+printf '%s' "$payload" | jq -e '.class | index("critical")' >/dev/null || fail "spent API budget chip not critical: $payload"
+tooltip="$(printf '%s' "$payload" | jq -r .tooltip)"
+[[ "$tooltip" == *'API budget'*'Vibe allowance'* ]] || fail "tooltip lacks both windows: $tooltip"
+[[ "$tooltip" == *'$150 budget'* ]] || fail "tooltip lacks the Vibe allowance size: $tooltip"
+[[ "$tooltip" == *'API exhausted · Vibe ok · in use'* ]] || fail "tooltip lacks the key verdicts: $tooltip"
+want='Mistral API budget is spent (HTTP 402); the official Vibe client still serves with the Vibe allowance at 0.13% used (resets 2099-01-01)'
+[[ "$tooltip" == *"$want"* ]] || fail "tooltip alert does not name Vibe: $tooltip"
+dump="$("$BIN" tui --dump)"
+[[ "$dump" == *'Vibe allowance'* && "$dump" == *"$want"* ]] || fail "dashboard lacks the Vibe allowance: $dump"
+"$BIN" validate >/dev/null || fail "validate rejects the vibe-monthly window"
+
+# No key Vibe-ok: the Vibe-serves wording drops, the window stays.
+billing_status exhausted '{"plan":"EDU","api":{"used_pct":100.0,"budget_usd":15.0,"resets_at":"2099-01-01T00:00:00Z","payg":false},"vibe":{"used_pct":100.0,"budget_usd":150.0,"resets_at":"2099-01-01T00:00:00Z","payg":false}}'
+out="$("$BIN" probe mistral)"
+[[ "$out" == 'mistral ok budget_exhausted monthly=100 spent=$1.10 vibe-monthly=100' ]] || fail "vibe-exhausted probe printed: $out"
+tooltip="$("$BIN" waybar | jq -r .tooltip)"
+[[ "$tooltip" == *'budget of the key in use is exhausted (HTTP 402)'* ]] || fail "vibe-exhausted alert: $tooltip"
+[[ "$tooltip" != *'Vibe client still serves'* ]] || fail "vibe-exhausted alert still says Vibe serves: $tooltip"
+[[ "$tooltip" == *'API exhausted · Vibe exhausted · in use'* ]] || fail "vibe-exhausted row label: $tooltip"
+
+# The key in use was rejected by the billing reads: the fallback's billing meters.
+billing_status ok 'null'
+python3 - "$KEY_STATUS" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["keys"][0]["status"], state["keys"][0]["http"] = "valid", 200
+json.dump(state, open(sys.argv[1], "w"))
+PY
+out="$("$BIN" probe mistral)"
+[[ "$out" == 'mistral ok monthly=100 spent=$1.10 vibe-monthly=0.132' ]] || fail "fallback billing probe printed: $out"
+
+# Malformed billing parts invent nothing: the old ledger output comes back.
+billing_status ok '{"plan":"EDU","api":{"used_pct":"x"},"vibe":[]}'
+python3 - "$KEY_STATUS" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["keys"][1]["billing"] = None
+json.dump(state, open(sys.argv[1], "w"))
+PY
+out="$("$BIN" probe mistral)"
+[[ "$out" == 'mistral ok budget_exhausted monthly=100 spent=$1.10' ]] || fail "malformed billing probe printed: $out"
+text="$("$BIN" waybar | jq -r .text)"
+[[ "$(grep -o 'bgcolor' <<<"$text" | grep -c .)" -eq 2 ]] || fail "malformed billing chip grew a meter: $text"
+key_status 1 valid 200 exhausted 402
+
 # --- replies from deleted transcripts keep counting this month ----------------
 
 rm "$A"

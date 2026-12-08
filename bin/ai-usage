@@ -26,7 +26,7 @@ from pathlib import Path
 # (`credits` + per-snapshot `credits_*`), so a v1 record must be re-probed.
 VERSION = 2
 # User-facing release.
-TOOL_VERSION = "1.15.0"
+TOOL_VERSION = "1.16.0"
 METER_WIDTH = 6
 TOOLTIP_METER_WIDTH = 10
 METER_FILL = "#f2f2f2"
@@ -1535,42 +1535,71 @@ def _mistral_key_configured() -> bool:
 # every key and records slot, role, key suffix, and HTTP status; ai-usage only
 # reads that record, never key material. A key Mistral accepts but refuses to
 # serve because its budget is spent (`exhausted`, HTTP 402) is not skipped, so
-# it can be the key in use.
+# it can be the key in use. --check also reads Mistral's billing API
+# (/v1/billing/subscription and /v1/billing/budget, the endpoints the official
+# Vibe client reads) into each key's `billing`: the API budget and the Vibe
+# allowance are separate meters, so a key whose API budget is spent can still
+# serve through Vibe (`vibe_status`).
 MISTRAL_KEY_RESOLVER = Path(os.environ.get("AI_USAGE_MISTRAL_KEY_RESOLVER", Path.home() / ".local/bin/omp-mistral-key"))
 MISTRAL_KEY_STATUS = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omp-mistral-key/status.json"
 
 
-def _mistral_key_rows() -> tuple[list[dict], int, bool]:
+def _mistral_billing_part(part) -> dict | None:
+    """One billing meter (`api` or `vibe`) as recorded, or None when malformed."""
+    if not isinstance(part, dict) or as_pct(part.get("used_pct")) is None:
+        return None
+    budget = _token_plan_number(part.get("budget_usd"))
+    resets = part.get("resets_at")
+    return {
+        "used_pct": part["used_pct"],
+        "budget_usd": float(budget) if budget is not None else None,
+        "resets_at": resets if isinstance(resets, str) and resets else None,
+    }
+
+
+def _mistral_key_rows() -> tuple[list[dict], int, bool, dict]:
     """(one row per configured key in priority order, count of rejected keys,
-    whether the key in use is out of budget)."""
+    whether the key in use is out of budget, billing of the key in use).
+
+    Billing comes from the key in use, else the first key that has it; the
+    Vibe allowance belongs to the organization, so it falls back to any key
+    that carries one. Billing holds `plan`, `api`, and `vibe`, each possibly None.
+    """
     if os.access(MISTRAL_KEY_RESOLVER, os.X_OK):
         try:
             subprocess.run([str(MISTRAL_KEY_RESOLVER), "--check"], capture_output=True, timeout=15, check=False)
         except (subprocess.TimeoutExpired, OSError):
             pass
+    billing: dict = {"plan": None, "api": None, "vibe": None}
     try:
         state = json.loads(MISTRAL_KEY_STATUS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return [], 0, False
+        return [], 0, False, billing
     active = state.get("active_slot") if isinstance(state, dict) else None
     rows: list[dict] = []
     rejected = 0
     in_use_exhausted = False
+    billed: list[tuple[bool, dict]] = []
     for key in (state.get("keys") if isinstance(state, dict) else None) or []:
         if not isinstance(key, dict) or not isinstance(key.get("slot"), int):
             continue
         status = str(key.get("status") or "unchecked")
         checked = key.get("checked_at")
+        vibe_status = key.get("vibe_status")
+        vibe_status = vibe_status if vibe_status in ("ok", "exhausted", "unknown") else None
+        verdict = f"API {status} · Vibe {vibe_status}" if vibe_status else status
         row = {
             "slot": key["slot"],
             "plan": str(key.get("role") or ""),
             "account": f"…{key.get('suffix') or '????'}",
-            "label": f"{status} · in use" if key["slot"] == active else status,
+            "label": f"{verdict} · in use" if key["slot"] == active else verdict,
             "used_pct": None,
             "fetched_at": datetime.fromtimestamp(checked, UTC).isoformat().replace("+00:00", "Z")
             if isinstance(checked, (int, float)) and not isinstance(checked, bool)
             else None,
         }
+        if vibe_status:
+            row["vibe_status"] = vibe_status
         if status == "rejected":
             rejected += 1
             row["error"] = f"{key.get('role') or 'key'} …{key.get('suffix')} rejected (HTTP {key.get('http')})"
@@ -1579,7 +1608,19 @@ def _mistral_key_rows() -> tuple[list[dict], int, bool]:
             if key["slot"] == active:
                 in_use_exhausted = True
         rows.append(row)
-    return rows, rejected, in_use_exhausted
+        if isinstance(key.get("billing"), dict):
+            billed.append((key["slot"] == active, key["billing"]))
+    # The key in use first, then priority order.
+    billed.sort(key=lambda item: not item[0])
+    if billed:
+        first = billed[0][1]
+        plan = first.get("plan")
+        billing["plan"] = plan if isinstance(plan, str) and plan.strip() else None
+        billing["api"] = _mistral_billing_part(first.get("api"))
+        billing["vibe"] = next(
+            (part for part in (_mistral_billing_part(b.get("vibe")) for _, b in billed) if part is not None), None
+        )
+    return rows, rejected, in_use_exhausted, billing
 
 
 def _mistral_entry(line: bytes) -> list | None:
@@ -1778,36 +1819,44 @@ def probe_mistral() -> dict:
         row["tokens"] += reply_tokens
         row["replies"] += 1
     budget = _mistral_budget()
+    key_rows, rejected, exhausted, billing = _mistral_key_rows()
+    api = billing["api"]
+    vibe = billing["vibe"]
     extra: dict = {"spent_usd": round(usd, 4)}
-    if budget is not None:
+    if api is not None and api["budget_usd"] is not None:
+        extra["budget_usd"] = api["budget_usd"]
+    elif api is None and budget is not None:
         extra["budget_usd"] = budget
     models = sorted(by_model.values(), key=lambda r: (-r["usd"], -r["tokens"], r["model"]))
     for row in models:
         row["usd"] = round(row["usd"], 4)
-    key_rows, rejected, exhausted = _mistral_key_rows()
-    # Mistral's own refusal outranks the ledger estimate: the key in use has
-    # nothing left, whatever the transcripts add up to.
-    if exhausted:
-        pct = 100.0
-    elif budget is not None:
-        pct = min(usd / budget * 100, 100.0)
+    # Mistral's billing API is authoritative; without it, Mistral's own refusal
+    # outranks the ledger estimate: the key in use has nothing left, whatever
+    # the transcripts add up to.
+    if api is not None:
+        pct = api["used_pct"]
+        label = "API budget"
+        month_resets = api["resets_at"] or resets_at
     else:
-        pct = None
+        if exhausted:
+            pct = 100.0
+        elif budget is not None:
+            pct = min(usd / budget * 100, 100.0)
+        else:
+            pct = None
+        label = "Month budget" if budget is not None or exhausted else "Month spend"
+        month_resets = resets_at
+    windows = [window("monthly", label, pct, month_resets, extra=extra)]
+    if vibe is not None:
+        vibe_extra = {"budget_usd": vibe["budget_usd"]} if vibe["budget_usd"] is not None else None
+        windows.append(window("vibe-monthly", "Vibe allowance", vibe["used_pct"], vibe["resets_at"], extra=vibe_extra))
     rec = {
         "id": MISTRAL_PROVIDER,
         "name": "Mistral",
         "logo": PROVIDER_INDEX[MISTRAL_PROVIDER][1],
-        "plan": "OMP ledger",
+        "plan": f"{billing['plan']} · OMP ledger" if billing["plan"] else "OMP ledger",
         "status": "ok",
-        "windows": [
-            window(
-                "monthly",
-                "Month budget" if budget is not None or exhausted else "Month spend",
-                pct,
-                resets_at,
-                extra=extra,
-            )
-        ],
+        "windows": windows,
         "spend": {
             "month": month,
             "usd": round(usd, 4),
@@ -1849,9 +1898,22 @@ def mistral_spend_lines(rec: dict) -> list[str]:
 
 def mistral_alert(rec: dict) -> str | None:
     """Plain-words reading of a refusal reason, for the tooltip and dashboard."""
-    if rec.get("reason") == "budget_exhausted":
+    if rec.get("reason") != "budget_exhausted":
+        return None
+    rows = [row for row in rec.get("account_usage") or [] if isinstance(row, dict)]
+    if not any(row.get("vibe_status") == "ok" for row in rows):
         return "Mistral is refusing requests: the budget of the key in use is exhausted (HTTP 402)"
-    return None
+    text = "Mistral API budget is spent (HTTP 402); the official Vibe client still serves"
+    vibe = window_by_kind(rec, "vibe-monthly") or {}
+    pct = as_pct(vibe.get("used_pct"))
+    if pct is None:
+        return text + " with the Vibe allowance"
+    used = f"{pct:.2f}".rstrip("0").rstrip(".") + "%" if 0 < pct < 1 else _pct_label(pct)
+    text += f" with the Vibe allowance at {used} used"
+    reset = parse_reset(vibe.get("resets_at"))
+    if reset is not None:
+        text += f" (resets {reset.strftime('%Y-%m-%d')})"
+    return text
 
 
 # --- OpenDesign (AMR) ----------------------------------------------------------
@@ -2741,6 +2803,8 @@ def window_lines(windows: list[dict], accounts: int) -> list[str]:
                 tail.append(f"{spent_text} of {_usd_label(float(extra_bits['budget_usd']))}")
             else:
                 tail.append(f"{spent_text} spent")
+        elif extra_bits.get("budget_usd") is not None:
+            tail.append(f"{_usd_label(float(extra_bits['budget_usd']))} budget")
         reset = reset_phrase(w.get("resets_at"))
         if reset:
             tail.append(reset)
@@ -2852,13 +2916,18 @@ def cmd_waybar() -> int:
         pcts = _anthropic_chip_pcts(rec, rows)
         text = " ".join([pango_escape(logo), *(meter(pct) for pct in pcts)])
     elif pid == "mistral":
-        # Month-to-date spend is the readout; a budget, or a key Mistral
-        # refuses for its spent budget, adds a meter before it.
+        # Month-to-date spend is the readout; a budget, Mistral's billing API,
+        # or a key Mistral refuses for its spent budget adds the API meter
+        # before it, and the Vibe allowance (billed apart from the API budget)
+        # adds its own meter after it. Warn/critical follow the API meter.
         month = window_by_kind(rec, "monthly") or {}
+        vibe = window_by_kind(rec, "vibe-monthly")
         month_bits = month.get("extra") if isinstance(month.get("extra"), dict) else {}
         spent = _token_plan_number(month_bits.get("spent_usd"))
         pct = as_pct(month.get("used_pct"))
-        bits = [meter(pct)] if pct is not None else []
+        bits = [meter(pct)] if pct is not None or vibe is not None else []
+        if vibe is not None:
+            bits.append(meter(vibe.get("used_pct")))
         bits.append(_usd_label(float(spent)) if spent is not None else meter(None))
         text = " ".join([pango_escape(logo), *bits])
         pcts = [pct]
