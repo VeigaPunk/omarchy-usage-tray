@@ -31,7 +31,7 @@ for Mistral, OMP's transcripts, and for OpenDesign, its account API), and the ch
 | `C` | Codex | Weekly 7-day, hottest account | `omp usage --provider openai-codex --json` |
 | `O` | OpenCode Go | Rolling 5-hour, weekly, monthly, per key | `omp usage --provider opencode-go --json` |
 | `M` | MiniMax | 7-day, 5-hour, hottest account | `omp usage --provider minimax-code --json` |
-| `g` | Google | Gemini weekly + 5-hour, shared Claude & GPT pools, hottest account | `omp usage --provider google-antigravity --json` |
+| `g` | Google | Gemini weekly + 5-hour, Argon weekly, shared Claude & GPT pools, hottest account | `omp usage --provider google-antigravity --json` |
 | `A` | Anthropic | One meter per account, filled to its binding window: 5-hour, weekly 7-day, or a per-model weekly cap (e.g. Fable) | `omp usage --provider anthropic --json` |
 | `⌘` | Command Code | Weekly + 5-hour credit windows, hottest account, credit balance across accounts | `omp usage --provider commandcode --json` |
 | `ⓜ` | Mistral | API budget meter, Vibe allowance meter, month-to-date spend (USD, OMP catalog prices); without billing data, an optional monthly budget meter, full when the key OMP uses is exhausted | OMP session transcripts + `models.yml` / auth store; key verdicts and billing (`/v1/billing/budget`, `/v1/billing/subscription`) from `omp-mistral-key --check` |
@@ -43,14 +43,24 @@ the bounded reason instead.
 
 ### Google shared pools
 
-The Google Antigravity account carries four quota pools: Gemini weekly, Gemini
-rolling 5-hour, and the shared third-party pools (Claude & GPT) on the same
-two windows. OMP reports each shared pool once per backing model under one
-`sharedGroup`, so the chip dedupes them and keeps the highest reading — one
+The Google Antigravity account carries up to five quota pools: Gemini weekly
+and Gemini rolling 5-hour (Gemini 4 Neon, Gemini 4 Hydrogen, Gemini 3.8 Flash),
+the Gemini 4 Argon weekly pool, and the shared third-party pools (Claude & GPT)
+on the weekly and 5-hour windows. Pro plans meter Argon apart from the other
+Gemini models, so it gets its own row and never raises the Gemini weekly
+reading; plans that fold Argon into the Gemini pool report no Argon bucket and
+the row is omitted. OMP reports each shared pool once per backing model under
+one `sharedGroup`, so the chip dedupes them and keeps the highest reading — one
 quota, never a sum. The compact bars show the Gemini weekly average and the
-hottest account; the tooltip shows the four pool averages and each account's
+hottest account; the tooltip shows every pool average and each account's
 binding pool. `g` is the logo; right-click is a no-op because the credential
 lives in OMP's auth store with no local file to flip.
+
+OMP pauses the `google-antigravity` provider by default (18.20.1 and later):
+while paused it refreshes no token and `omp usage` returns no report, so the
+row keeps its last good meters and stops updating. Listing the provider under
+`auth.unpausedProviders` in OMP's global `config.yml` turns it back on; OMP
+marks that setting as at your own risk for the Google account.
 
 ### Anthropic model caps
 

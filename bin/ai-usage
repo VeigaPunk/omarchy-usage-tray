@@ -826,14 +826,17 @@ def probe_opencode_go() -> dict:
 # --- Google -------------------------------------------------------------------
 
 # OMP meters the Google Antigravity account as `google-antigravity`: one report
-# per credential with four quota pools — Gemini weekly, Gemini rolling 5-hour,
-# and the shared third-party pools (Claude & GPT) on the same two windows.
+# per credential with up to five quota pools — Gemini weekly and rolling 5-hour
+# (Neon, Hydrogen, Flash), the Gemini 4 Argon weekly pool that Pro plans meter
+# apart from them, and the shared third-party pools (Claude & GPT) on the
+# weekly and 5-hour windows.
 # Shared pools appear once per backing model with the same `sharedGroup`; they
 # are one quota, so the row dedupes them and keeps the highest reading instead
 # of counting the pool twice.
 GOOGLE_WINDOWS = (
     ("weekly", "weekly", "7d", "Gemini weekly"),
     ("5h", "session", "5h", "Gemini 5 Hour"),
+    ("argon-weekly", "argon-weekly", "Ar 7d", "Argon weekly"),
     ("shared-weekly", "shared-weekly", "3p 7d", "Claude & GPT weekly"),
     ("shared-5h", "shared-session", "3p 5h", "Claude & GPT 5 Hour"),
 )
@@ -856,7 +859,15 @@ def _google_report(report: dict) -> dict:
         win_id = str(win.get("id") or "")
         if win_id not in ("weekly", "5h"):
             continue
-        pool = f"shared-{win_id}" if scope.get("shared") else win_id
+        limit_id = str(limit.get("id") or "")
+        if scope.get("shared"):
+            pool = f"shared-{win_id}"
+        elif ":google-argon:" in limit_id or ":gemini-argon-" in limit_id:
+            # OMP 18.20+ names the counter `google-argon`; older builds filed
+            # the same bucket under `google`. Either way it is not Gemini's pool.
+            pool = f"argon-{win_id}"
+        else:
+            pool = win_id
         if pool not in GOOGLE_KINDS:
             continue
         amount = limit.get("amount") if isinstance(limit.get("amount"), dict) else {}
@@ -921,6 +932,7 @@ def probe_google() -> dict:
 
     weekly, weekly_accounts, weekly_reset = _omp_window_average(rows, "weekly")
     session, session_accounts, session_reset = _omp_window_average(rows, "session")
+    argon_weekly, argon_weekly_accounts, argon_weekly_reset = _omp_window_average(rows, "argon-weekly")
     shared_weekly, shared_weekly_accounts, shared_weekly_reset = _omp_window_average(rows, "shared-weekly")
     shared_session, shared_session_accounts, shared_session_reset = _omp_window_average(rows, "shared-session")
 
@@ -943,7 +955,7 @@ def probe_google() -> dict:
             (row.get("resets_at") for row in rows if row.get("used_pct") == hottest and row.get("resets_at")),
             None,
         )
-    averages = (weekly, session, shared_weekly, shared_session)
+    averages = (weekly, session, argon_weekly, shared_weekly, shared_session)
     status = "ok" if any(pct is not None for pct in averages) else "unknown"
     windows = [
         window(
@@ -958,6 +970,19 @@ def probe_google() -> dict:
             session,
             session_reset,
         ),
+    ]
+    # Plans that fold Argon into the Gemini pool report no Argon bucket; the
+    # row only exists when an account answered for it.
+    if argon_weekly_accounts:
+        windows.append(
+            window(
+                "argon-weekly",
+                f"{argon_weekly_accounts}-account Argon weekly",
+                argon_weekly,
+                argon_weekly_reset,
+            )
+        )
+    windows += [
         window(
             "shared-weekly",
             f"{shared_weekly_accounts}-account Claude & GPT weekly"
