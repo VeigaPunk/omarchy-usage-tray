@@ -96,6 +96,7 @@ cat <<'JSON'
       "limits": [
         {"id": "google-antigravity:google:default:gemini-weekly", "label": "Gemini", "scope": {"provider": "google-antigravity", "windowId": "weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 10, "limit": 100, "remaining": 90, "usedFraction": 0.1, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:google:default:gemini-5h", "label": "Gemini", "scope": {"provider": "google-antigravity", "windowId": "5h"}, "window": {"id": "5h", "resetsAt": 4102448400000}, "amount": {"used": 50, "limit": 100, "remaining": 50, "usedFraction": 0.5, "unit": "percent"}, "status": "ok"},
+        {"id": "google-antigravity:google-argon:default:gemini-argon-wtu-weekly", "label": "Gemini (Argon)", "scope": {"provider": "google-antigravity", "windowId": "weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 45, "limit": 100, "remaining": 55, "usedFraction": 0.45, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:anthropic:default:3p-weekly", "label": "Claude & GPT (shared)", "scope": {"shared": true, "sharedGroup": "3p-weekly:weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 30, "limit": 100, "remaining": 70, "usedFraction": 0.3, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:openai:default:3p-weekly", "label": "Claude & GPT (shared)", "scope": {"shared": true, "sharedGroup": "3p-weekly:weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 20, "limit": 100, "remaining": 80, "usedFraction": 0.2, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:anthropic:default:3p-5h", "label": "Claude & GPT (shared)", "scope": {"shared": true, "sharedGroup": "3p-5h:5h"}, "window": {"id": "5h", "resetsAt": 4102448400000}, "amount": {"used": 40, "limit": 100, "remaining": 60, "usedFraction": 0.4, "unit": "percent"}, "status": "ok"},
@@ -109,6 +110,7 @@ cat <<'JSON'
       "limits": [
         {"id": "google-antigravity:google:default:gemini-weekly", "label": "Gemini", "scope": {"provider": "google-antigravity", "windowId": "weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 20, "limit": 100, "remaining": 80, "usedFraction": 0.2, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:google:default:gemini-5h", "label": "Gemini", "scope": {"provider": "google-antigravity", "windowId": "5h"}, "window": {"id": "5h", "resetsAt": 4102452000000}, "amount": {"used": 90, "limit": 100, "remaining": 10, "usedFraction": 0.9, "unit": "percent"}, "status": "ok"},
+        {"id": "google-antigravity:google:default:gemini-argon-wtu-weekly", "label": "Gemini (Argon)", "scope": {"provider": "google-antigravity", "windowId": "weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 25, "limit": 100, "remaining": 75, "usedFraction": 0.25, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:anthropic:default:3p-weekly", "label": "Claude & GPT (shared)", "scope": {"shared": true, "sharedGroup": "3p-weekly:weekly"}, "window": {"id": "weekly", "resetsAt": 4103049600000}, "amount": {"used": 60, "limit": 100, "remaining": 40, "usedFraction": 0.6, "unit": "percent"}, "status": "ok"},
         {"id": "google-antigravity:anthropic:default:3p-5h", "label": "Claude & GPT (shared)", "scope": {"shared": true, "sharedGroup": "3p-5h:5h"}, "window": {"id": "5h", "resetsAt": 4102452000000}, "amount": {"used": 70, "limit": 100, "remaining": 30, "usedFraction": 0.7, "unit": "percent"}, "status": "ok"}
       ]
@@ -146,6 +148,7 @@ assert rec["name"] == "Google" and rec["logo"] == "g", rec
 assert rec["windows"] == [
     {"kind": "weekly", "label": "2-account weekly", "used_pct": 15, "resets_at": "2100-01-08T00:00:00Z"},
     {"kind": "session", "label": "2-account 5 Hour", "used_pct": 70, "resets_at": "2100-01-01T01:00:00Z"},
+    {"kind": "argon-weekly", "label": "2-account Argon weekly", "used_pct": 35, "resets_at": "2100-01-08T00:00:00Z"},
     {"kind": "shared-weekly", "label": "2-account Claude & GPT weekly", "used_pct": 45, "resets_at": "2100-01-08T00:00:00Z"},
     {"kind": "shared-session", "label": "2-account Claude & GPT 5 Hour", "used_pct": 55, "resets_at": "2100-01-01T01:00:00Z"},
     {"kind": "special", "label": "Hottest account", "used_pct": 90, "resets_at": "2100-01-01T02:00:00Z"},
@@ -156,6 +159,8 @@ assert [row.get("used_pct") for row in usage] == [50, 90], usage
 assert [row.get("label") for row in usage] == ["Gemini 5 Hour", "Gemini 5 Hour"], usage
 assert [row.get("windows", {}).get("weekly", {}).get("used_pct") for row in usage] == [10, 20], usage
 assert [row.get("windows", {}).get("session", {}).get("used_pct") for row in usage] == [50, 90], usage
+# Argon is its own pool under either OMP counter name; it never raises Gemini weekly.
+assert [row.get("windows", {}).get("argon-weekly", {}).get("used_pct") for row in usage] == [45, 25], usage
 # Shared pools dedupe per account: highest reading wins, not a sum.
 assert [row.get("windows", {}).get("shared-weekly", {}).get("used_pct") for row in usage] == [30, 60], usage
 assert [row.get("windows", {}).get("shared-session", {}).get("used_pct") for row in usage] == [40, 70], usage
@@ -207,6 +212,7 @@ def row(prefix):
 
 assert "15%" in row("Weekly "), plain
 assert "70%" in row("5 Hour "), plain
+assert "35%" in row("Argon weekly "), plain
 assert "45%" in row("Claude & GPT weekly "), plain
 assert "55%" in row("Claude & GPT 5 Hour "), plain
 assert "90%" in row("Hottest account "), plain
