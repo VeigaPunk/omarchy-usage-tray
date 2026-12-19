@@ -70,7 +70,7 @@ cache_path, selected_path, selected, specs = sys.argv[1], sys.argv[2], sys.argv[
 names = {
     "codex": ("Codex", "C"), "opencode-go": ("OpenCode Go", "O"),
     "minimax": ("MiniMax", "M"), "google": ("Google", "g"),
-    "anthropic": ("Anthropic", "A"), "commandcode": ("Command Code", "⌘"),
+    "anthropic": ("Anthropic", "A"), "omp-pass": ("omp pass", "P"),
     "mistral": ("Mistral", "ⓜ"), "amr": ("OpenDesign", "◇"),
 }
 providers = {}
@@ -172,13 +172,13 @@ visited="$(
 # --- no roster: every usable provider cycles ---------------------------------
 
 export AI_USAGE_PROVIDERS_FILE="$ABSENT_ROSTER"
-seed_cache codex codex opencode-go google anthropic minimax
+seed_cache codex codex opencode-go google anthropic minimax omp-pass mistral amr
 err="$TMP/err-no-roster"
-visited="$(cycle_walk next 5 2>"$err")"
+visited="$(cycle_walk next 8 2>"$err")"
 [[ ! -s "$err" ]] || fail "no roster warned: $(cat "$err")"
-# PROVIDERS order over the five usable records, wrapping back to the start.
-[[ "$visited" == "$(printf 'opencode-go\nminimax\ngoogle\nanthropic\ncodex')" ]] ||
-  fail "no-roster cycle visited $(printf '%s' "$visited" | tr '\n' ' ')want 'opencode-go minimax google anthropic codex'"
+# PROVIDERS order over the eight usable records, wrapping back to the start.
+[[ "$visited" == "$(printf 'opencode-go\nminimax\ngoogle\nanthropic\nomp-pass\nmistral\namr\ncodex')" ]] ||
+  fail "no-roster cycle visited $(printf '%s' "$visited" | tr '\n' ' ')want 'opencode-go minimax google anthropic omp-pass mistral amr codex'"
 
 # --- unknown id warns once and is skipped ------------------------------------
 
@@ -250,7 +250,8 @@ fi
 # No roster probes all 8 providers. Mistral reads OMP's models.yml and
 # transcripts directly, and OpenDesign reads its own sign-in slots (none in this
 # isolated HOME, so amr resolves no_login without touching the network): the
-# other 6 make exactly one `omp usage` call each, and nothing else calls omp.
+# other 6 (five OMP-metered providers plus omp pass) make exactly one
+# `omp usage` call each, and nothing else calls omp.
 unset AI_USAGE_PROVIDERS
 rm -f "$AI_USAGE_CACHE"
 : >"$AI_USAGE_OMP_LOG"

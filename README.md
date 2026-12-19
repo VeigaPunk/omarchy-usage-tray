@@ -1,10 +1,10 @@
 # omarchy-usage-tray
 
 Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
-Command Code, Mistral, and OpenDesign usage.
+omp pass, Mistral, and OpenDesign usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.16.0** (`ai-usage --version`).
+Current release: **1.17.0** (`ai-usage --version`).
 
 Every usage meter except Mistral's and OpenDesign's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
@@ -15,9 +15,9 @@ and Vibe allowance that Mistral's billing API reports (see
 OpenDesign's API keys cannot read their quota, so the chip signs in to each
 OpenDesign account with the official `vela` CLI and reads the Coding Plan from
 the account API (see [OpenDesign Coding Plan](#opendesign-coding-plan)).
-The chip only scopes to authed, metered providers (status ok, a numeric window,
-or a credit balance — see `_provider_usable`): a provider that cannot show a
-real number drops out of the cycle instead of rendering an invented zero.
+The chip only scopes to authed, metered providers (status ok or a numeric
+window — see `_provider_usable`): a provider that cannot show a real number
+drops out of the cycle instead of rendering an invented zero.
 
 **Wiki:** [Devin wiki](https://app.devin.ai/org/veigapunk/wiki/VeigaPunk/omarchy-usage-tray?branch=main)
 
@@ -33,7 +33,7 @@ for Mistral, OMP's transcripts, and for OpenDesign, its account API), and the ch
 | `M` | MiniMax | 7-day, 5-hour, hottest account | `omp usage --provider minimax-code --json` |
 | `g` | Google | Gemini weekly + 5-hour, shared Claude & GPT pools, hottest account | `omp usage --provider google-antigravity --json` |
 | `A` | Anthropic | One meter per account, filled to its binding window: 5-hour, weekly 7-day, or a per-model weekly cap (e.g. Fable) | `omp usage --provider anthropic --json` |
-| `⌘` | Command Code | Weekly + 5-hour credit windows, hottest account, credit balance across accounts | `omp usage --provider commandcode --json` |
+| `P` | omp pass | 5-hour, weekly, hottest account | `omp usage --provider stencil --json` |
 | `ⓜ` | Mistral | API budget meter, Vibe allowance meter, month-to-date spend (USD, OMP catalog prices); without billing data, an optional monthly budget meter, full when the key OMP uses is exhausted | OMP session transcripts + `models.yml` / auth store; key verdicts and billing (`/v1/billing/budget`, `/v1/billing/subscription`) from `omp-mistral-key --check` |
 | `◇` | OpenDesign | One meter per account, filled to its binding Coding Plan window (5-hour or weekly credits); wallet balance | `ai-usage login amr` (`vela login`) + `amr-api.open-design.ai` billing preflight |
 
@@ -69,23 +69,13 @@ Extra Usage is reported in dollars, not a rate window, so it is not metered.
 `A` is the logo; right-click is a no-op because the credential lives in OMP's
 auth store with no local file to flip.
 
-### Command Code credits
+### omp pass
 
-Command Code meters each API-key credential with a rolling 5-hour and a weekly
-credit window, reported as a share of the plan cap (GOAT: 14 and 35 credits for
-the 5-hour and weekly windows), plus the credit balance — monthly + purchased +
-free credits, a counter with no ceiling and no reported reset time. The chip
-renders the `⌘` logo, a weekly-average bar, a hottest-account bar, and the
-summed balance as a counter (`⌘ ▭ ▭ 140cr`). The balance is summed once per
-credit pool: credentials in the same org share one pool and count once. If any
-credential answers no balance the total is withheld instead of understated —
-the chip drops the counter, the tooltip shows `—`, and the reason reads
-`partial_usage`. An account at zero balance turns the chip red even while its
-windows read idle, because it is blocked. The tooltip shows the weekly and
-5-hour averages, the hottest account, a `Credit balance … credits left` line,
-and one numbered row per account with its binding window and balance.
-Pay-as-you-go accounts report only the balance. `⌘` is the logo; right-click
-is a no-op because the credentials live in OMP's auth store.
+omp pass reports one shared weekly window and one rolling 5-hour window per
+account. The chip shows the average weekly meter and the hottest account, and
+the tooltip lists both averages, the hottest account, and a numbered row per
+account at the window that binds it. `P` is the logo; right-click is a no-op
+because the credentials live in OMP's auth store.
 
 ### Mistral spend
 
