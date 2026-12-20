@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from pathlib import Path
 # so a v1 record must be re-probed.
 VERSION = 2
 # User-facing release.
-TOOL_VERSION = "1.18.0"
+TOOL_VERSION = "1.19.0"
 METER_WIDTH = 6
 TOOLTIP_METER_WIDTH = 10
 METER_FILL = "#f2f2f2"
@@ -1795,6 +1796,28 @@ def mistral_spend_lines(rec: dict) -> list[str]:
     return lines
 
 
+def vercel_gateway_lines(rec: dict) -> list[str]:
+    """AI Gateway model usage, costliest first; empty for other providers."""
+    gw = rec.get("ai_gateway")
+    if not isinstance(gw, dict) or not gw:
+        return []
+    models = [m for m in gw.get("models") or [] if isinstance(m, dict)]
+    if not models:
+        return [f"AI Gateway models: {gw.get('error') or 'unavailable'}"]
+    cost = sum(float(m.get("cost_usd") or 0) for m in models)
+    reqs = sum(int(m.get("requests") or 0) for m in models)
+    tokens = sum(int(m.get("input_tokens") or 0) + int(m.get("output_tokens") or 0) for m in models)
+    lines = [f"AI Gateway models · {_usd_label(cost)} · {reqs} req · {_tokens_label(tokens)} tok"]
+    for m in models[:6]:
+        lines.append(
+            f"  {str(m.get('model'))[:34]:<34} {_usd_label(float(m.get('cost_usd') or 0)):>7}  "
+            f"{int(m.get('requests') or 0)} req  "
+            f"{_tokens_label(int(m.get('input_tokens') or 0) + int(m.get('output_tokens') or 0))} tok"
+        )
+    lines.append("via gateway /v1/report" if gw.get("source") == "report" else "via gateway requests list")
+    return lines
+
+
 def mistral_alert(rec: dict) -> str | None:
     """Plain-words reading of a refusal reason, for the tooltip and dashboard."""
     if rec.get("reason") != "budget_exhausted":
@@ -2215,6 +2238,234 @@ VERCEL_PROVIDER = "vercel"
 VERCEL_REQUEST_TIMEOUT = 45
 
 
+def _vercel_api_base() -> str:
+    return (os.environ.get("AI_USAGE_VERCEL_API_URL") or "https://api.vercel.com").rstrip("/")
+
+
+def _vercel_gateway_base() -> str:
+    return (os.environ.get("AI_USAGE_VERCEL_GATEWAY_URL") or "https://ai-gateway.vercel.sh").rstrip("/")
+
+
+def _vercel_gateway_number(value) -> int | float | None:
+    """Gateway amounts may arrive as JSON strings; normalize before parsing."""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+    return _token_plan_number(value)
+
+
+def _vercel_read_json_file(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _vercel_gateway_key() -> str | None:
+    for name in ("AI_USAGE_VERCEL_GATEWAY_KEY", "AI_GATEWAY_API_KEY"):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    db = omp_agent_dir() / "agent.db"
+    try:
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
+    except Exception:  # noqa: BLE001 - missing or unreadable DB means no key
+        return None
+    try:
+        row = conn.execute(
+            "SELECT json_extract(data, '$.key') FROM auth_credentials "
+            "WHERE provider = 'vercel-ai-gateway' AND credential_type = 'api_key' "
+            "AND disabled_cause IS NULL ORDER BY id LIMIT 1"
+        ).fetchone()
+    except Exception:  # noqa: BLE001 - schema drift or unreadable DB means no key
+        return None
+    finally:
+        conn.close()
+    value = row[0] if row else None
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _vercel_cli_token() -> str | None:
+    value = (os.environ.get("AI_USAGE_VERCEL_TOKEN") or "").strip()
+    if value:
+        return value
+    override = os.environ.get("AI_USAGE_VERCEL_AUTH_FILE")
+    path = Path(override) if override else Path.home() / ".local/share/com.vercel.cli/auth.json"
+    data = _vercel_read_json_file(path)
+    token = data.get("token") if data else None
+    if isinstance(token, str) and token.strip():
+        return token.strip()
+    return None
+
+
+def _vercel_team_id() -> str | None:
+    value = (os.environ.get("AI_USAGE_VERCEL_TEAM_ID") or "").strip()
+    if value:
+        return value
+    override = os.environ.get("AI_USAGE_VERCEL_CONFIG_FILE")
+    path = Path(override) if override else Path.home() / ".local/share/com.vercel.cli/config.json"
+    data = _vercel_read_json_file(path)
+    team = data.get("currentTeam") if data else None
+    if isinstance(team, str) and team.strip():
+        return team.strip()
+    return None
+
+
+def _vercel_api_get(url: str, token: str | None, timeout: float = 20) -> tuple[dict | None, str | None]:
+    headers = {
+        "User-Agent": f"ai-usage/{TOOL_VERSION}",
+        "Accept": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as err:
+        if err.code == 402:
+            return None, "no_credits"
+        if err.code == 401:
+            return None, "no_auth"
+        if err.code == 403:
+            return None, "forbidden"
+        return None, f"http_{err.code}"
+    except (socket.timeout, TimeoutError):
+        return None, "timeout"
+    except urllib.error.URLError as err:
+        if isinstance(err.reason, (socket.timeout, TimeoutError)):
+            return None, "timeout"
+        return None, "network"
+    except OSError:
+        return None, "network"
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, "bad_payload"
+    if not isinstance(payload, dict):
+        return None, "bad_payload"
+    return payload, None
+
+
+def _vercel_gateway_credits(key: str) -> tuple[dict | None, str | None]:
+    return _vercel_api_get(f"{_vercel_gateway_base()}/v1/credits", key)
+
+
+def _vercel_gateway_report(key: str, start_date: str, end_date: str) -> tuple[list[dict] | None, str | None]:
+    query = urllib.parse.urlencode({"start_date": start_date, "end_date": end_date, "group_by": "model"})
+    payload, failure = _vercel_api_get(f"{_vercel_gateway_base()}/v1/report?{query}", key)
+    if payload is None:
+        return None, failure or "bad_payload"
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return None, "bad_payload"
+    return results, None
+
+
+def _vercel_gateway_requests(
+    token: str, team_id: str, since: str, until: str
+) -> tuple[list[dict] | None, str | None]:
+    rows: list[dict] = []
+    cursor: str | None = None
+    for _page in range(10):
+        params = {"order": "desc", "since": since, "until": until, "limit": 100, "teamId": team_id}
+        if cursor:
+            params["next"] = cursor
+        url = f"{_vercel_api_base()}/ai-gateway/requests/list?{urllib.parse.urlencode(params)}"
+        payload, failure = _vercel_api_get(url, token)
+        if payload is None:
+            return None, failure or "bad_payload"
+        page = payload.get("requests")
+        if not isinstance(page, list):
+            return None, "bad_payload"
+        rows.extend(item for item in page if isinstance(item, dict))
+        next_cursor = payload.get("nextCursor")
+        if not isinstance(next_cursor, str) or not next_cursor:
+            break
+        cursor = next_cursor
+    return rows, None
+
+
+def _vercel_gateway_models_from_report(results: list[dict]) -> list[dict]:
+    rows: list[dict] = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        model = result.get("model")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        cost = _vercel_gateway_number(result.get("total_cost"))
+        requests = _vercel_gateway_number(result.get("request_count"))
+        input_tokens = _vercel_gateway_number(result.get("input_tokens"))
+        output_tokens = _vercel_gateway_number(result.get("output_tokens"))
+        cached = _vercel_gateway_number(result.get("cached_input_tokens"))
+        reasoning = _vercel_gateway_number(result.get("reasoning_tokens"))
+        rows.append(
+            {
+                "model": model,
+                "cost_usd": round(float(cost or 0), 4),
+                "requests": int(requests or 0),
+                "input_tokens": int(input_tokens or 0),
+                "output_tokens": int(output_tokens or 0),
+                "cached_input_tokens": int(cached or 0),
+                "reasoning_tokens": int(reasoning or 0),
+            }
+        )
+    rows.sort(key=lambda row: (-row["cost_usd"], -row["requests"], row["model"]))
+    return rows
+
+
+def _vercel_gateway_models_from_requests(requests: list[dict]) -> list[dict]:
+    groups: dict[str, dict] = {}
+    for row in requests:
+        if not isinstance(row, dict):
+            continue
+        model = row.get("aiModel")
+        if not isinstance(model, str) or not model.strip():
+            continue
+        entry = groups.setdefault(
+            model,
+            {
+                "model": model,
+                "cost_usd": 0.0,
+                "requests": 0,
+                "errors": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_input_tokens": 0,
+                "reasoning_tokens": 0,
+            },
+        )
+        cost = _vercel_gateway_number(row.get("billedCost"))
+        if cost is None:
+            cost = _vercel_gateway_number(row.get("cost"))
+        entry["cost_usd"] += float(cost or 0)
+        entry["requests"] += 1
+        status = _vercel_gateway_number(row.get("httpStatus"))
+        if status is not None and status >= 400:
+            entry["errors"] += 1
+        for field, key in (
+            ("input_tokens", "inputTokens"),
+            ("output_tokens", "outputTokens"),
+            ("cached_input_tokens", "cachedInputTokens"),
+            ("reasoning_tokens", "reasoningTokens"),
+        ):
+            entry[field] += int(_vercel_gateway_number(row.get(key)) or 0)
+    rows = list(groups.values())
+    for row in rows:
+        row["cost_usd"] = round(row["cost_usd"], 4)
+    rows.sort(key=lambda row: (-row["cost_usd"], -row["requests"], row["model"]))
+    return rows
+
+
 def _vercel_json(args: list[str]) -> tuple[dict | None, str | None]:
     """One `vercel <args> --json` call: (payload, bounded reason).
 
@@ -2300,10 +2551,88 @@ def probe_vercel() -> dict:
                 extra["spent_usd"] = round(float(current), 4)
             windows.append(window("budget", "Spend budget", pct, resets_at, extra=extra))
     # What Vercel actually bills this cycle: the plan, add-ons, and usage.
-    if total is not None:
-        windows.append(window("spend", "Cycle total", None, resets_at, extra={"spent_usd": round(float(total), 4)}))
+    spend_window = (
+        window("spend", "Cycle total", None, resets_at, extra={"spent_usd": round(float(total), 4)})
+        if total is not None
+        else None
+    )
+
+    p_from = period.get("from") if isinstance(period.get("from"), str) else None
+    p_to = period.get("to") if isinstance(period.get("to"), str) else None
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    start_date = p_from[:10] if p_from else datetime.now(UTC).strftime("%Y-%m-01")
+    end_date = min(today, p_to[:10]) if p_to else today
+
+    # AI Gateway Token Pass limits come from the gateway's own credits
+    # endpoint; the key is optional, so a missing key simply leaves those
+    # windows out.
+    key = _vercel_gateway_key()
+    credits: dict | None = None
+    tp: dict | None = None
+    tp_windows: list[dict] = []
+    if key:
+        credits, _c_err = _vercel_gateway_credits(key)
+        if isinstance(credits, dict):
+            tp = credits.get("token_pass") if isinstance(credits.get("token_pass"), dict) else None
+    if tp:
+        w = tp.get("window") if isinstance(tp.get("window"), dict) else None
+        if w:
+            limit = _vercel_gateway_number(w.get("limit"))
+            used_5h = _vercel_gateway_number(w.get("used"))
+            if limit is not None and float(limit) > 0 and used_5h is not None:
+                tp_windows.append(
+                    window(
+                        "token-pass-5h",
+                        "Token Pass 5-hour",
+                        ratio(used_5h, limit),
+                        w.get("resets_at") if isinstance(w.get("resets_at"), str) else None,
+                        extra={"spent_usd": round(float(used_5h), 4), "budget_usd": float(limit)},
+                    )
+                )
+        granted = _vercel_gateway_number(tp.get("granted"))
+        remaining = _vercel_gateway_number(tp.get("remaining"))
+        if granted is not None and float(granted) > 0 and remaining is not None:
+            used_month = max(0.0, float(granted) - float(remaining))
+            tp_windows.append(
+                window(
+                    "token-pass",
+                    "Token Pass month",
+                    ratio(used_month, granted),
+                    tp.get("resets_at") if isinstance(tp.get("resets_at"), str) else None,
+                    extra={"spent_usd": round(used_month, 4), "budget_usd": float(granted)},
+                )
+            )
+    windows.extend(tp_windows)
+    if spend_window is not None:
+        windows.append(spend_window)
     if not windows:
         return _empty_vercel("unknown", "bad_payload")
+
+    models: list[dict] | None = None
+    source: str | None = None
+    error: str | None = None
+    if not key:
+        error = "no_key"
+    else:
+        results, rep_err = _vercel_gateway_report(key, start_date, end_date)
+        if results is not None:
+            models = _vercel_gateway_models_from_report(results)
+            source = "report"
+        if models is None:
+            token = _vercel_cli_token()
+            team = _vercel_team_id()
+            if token and team:
+                now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                since = p_from or (start_date + "T00:00:00Z")
+                until = min(now_iso, p_to) if p_to else now_iso
+                reqs, req_err = _vercel_gateway_requests(token, team, since, until)
+                if reqs is not None:
+                    models = _vercel_gateway_models_from_requests(reqs)
+                    source = "requests"
+                else:
+                    error = req_err or rep_err or "bad_payload"
+            else:
+                error = rep_err or "no_auth"
 
     rec = {
         "id": VERCEL_PROVIDER,
@@ -2314,6 +2643,23 @@ def probe_vercel() -> dict:
         "snapshot": {"reports": 1, "accounts_without_usage": 0, "disabled_credentials": 0},
         "measured_at": iso_now(),
     }
+    if key or error:
+        gateway: dict = {
+            "models": models or [],
+            "source": source,
+            "since": start_date,
+            "until": end_date,
+        }
+        if error is not None:
+            gateway["error"] = error
+        if isinstance(credits, dict):
+            balance = _vercel_gateway_number(credits.get("balance"))
+            if balance is not None:
+                gateway["balance_usd"] = float(balance)
+            total_used = _vercel_gateway_number(credits.get("total_used"))
+            if total_used is not None:
+                gateway["total_used_usd"] = float(total_used)
+        rec["ai_gateway"] = gateway
     context = payload.get("context")
     if isinstance(context, str) and context.strip():
         rec["plan"] = context.strip()
@@ -2459,6 +2805,10 @@ def render_dashboard(cache: dict | None = None, selected: str | None = None) -> 
     spend_lines = mistral_spend_lines(rec)
     if spend_lines:
         lines.extend(spend_lines)
+        lines.append("")
+    gw_lines = vercel_gateway_lines(rec)
+    if gw_lines:
+        lines.extend(gw_lines)
         lines.append("")
     lines.append("h/l or 1-9 switch · r refresh · q quit")
     return "\n".join(lines) + "\n"
@@ -2939,18 +3289,27 @@ def cmd_waybar() -> int:
         text = " ".join([pango_escape(logo), *bits])
         pcts = [as_pct(row.get("used_pct")) for row in rows]
     elif pid == "vercel":
-        # Included credit and the spend budget are the two ceilings; the cycle
-        # total is the number Vercel bills, shown as dollars beside them.
+        # Included credit, the spend budget, and Token Pass are the ceilings;
+        # the cycle total is the number Vercel bills, shown as dollars beside them.
         credit = window_by_kind(rec, "credits") or {}
         budget = window_by_kind(rec, "budget") or {}
+        tp5 = window_by_kind(rec, "token-pass-5h") or {}
+        tpm = window_by_kind(rec, "token-pass") or {}
         spend = window_by_kind(rec, "spend") or {}
         spend_bits = spend.get("extra") if isinstance(spend.get("extra"), dict) else {}
         spent = _token_plan_number(spend_bits.get("spent_usd"))
         bits = [meter(credit.get("used_pct")), meter(budget.get("used_pct"))]
+        if tp5:
+            bits.append(meter(tp5.get("used_pct")))
         if spent is not None:
             bits.append(_usd_label(float(spent)))
         text = " ".join([pango_escape(logo), *bits])
-        pcts = [as_pct(credit.get("used_pct")), as_pct(budget.get("used_pct"))]
+        pcts = [
+            as_pct(credit.get("used_pct")),
+            as_pct(budget.get("used_pct")),
+            as_pct(tp5.get("used_pct")),
+            as_pct(tpm.get("used_pct")),
+        ]
     else:
         weekly = window_by_kind(rec, "weekly") or window_by_kind(rec, "monthly") or {}
         extra = extra_window(rec)
@@ -2995,6 +3354,11 @@ def cmd_waybar() -> int:
         lines.append("")
         lines.extend(pango_escape(line) for line in spend_lines[:-1])
         lines.append(muted(spend_lines[-1]))
+    gw_lines = vercel_gateway_lines(rec)
+    if gw_lines:
+        lines.append("")
+        lines.extend(pango_escape(line) for line in gw_lines[:-1])
+        lines.append(muted(gw_lines[-1]))
     lines.extend(_snapshot_section(rec))
     if age is not None:
         lines.append(muted(f"updated {age_text(age)}"))
