@@ -1,12 +1,12 @@
 # omarchy-usage-tray
 
 Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
-omp pass, Mistral, and OpenDesign usage.
+omp pass, Mistral, OpenDesign, and Vercel usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.17.0** (`ai-usage --version`).
+Current release: **1.18.0** (`ai-usage --version`).
 
-Every usage meter except Mistral's and OpenDesign's comes from
+Every usage meter except Mistral's, OpenDesign's, and Vercel's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
 required, because OMP meters those same subscriptions from its auth store.
 Mistral's spend is a ledger of what OMP spent, metered against the API budget
@@ -24,7 +24,8 @@ drops out of the cycle instead of rendering an invented zero.
 ## Providers
 
 Every provider below is metered on every probe, from `omp usage --json` (or,
-for Mistral, OMP's transcripts, and for OpenDesign, its account API), and the chip renders whichever one is selected.
+for Mistral, OMP's transcripts, for OpenDesign, its account API, and for
+Vercel, the Vercel CLI), and the chip renders whichever one is selected.
 
 | Logo | Provider | Windows the chip shows | Source |
 |---|---|---|---|
@@ -36,6 +37,7 @@ for Mistral, OMP's transcripts, and for OpenDesign, its account API), and the ch
 | `P` | omp pass | 5-hour, weekly, hottest account | `omp usage --provider stencil --json` |
 | `ⓜ` | Mistral | API budget meter, Vibe allowance meter, month-to-date spend (USD, OMP catalog prices); without billing data, an optional monthly budget meter, full when the key OMP uses is exhausted | OMP session transcripts + `models.yml` / auth store; key verdicts and billing (`/v1/billing/budget`, `/v1/billing/subscription`) from `omp-mistral-key --check` |
 | `◇` | OpenDesign | One meter per account, filled to its binding Coding Plan window (5-hour or weekly credits); wallet balance | `ai-usage login amr` (`vela login`) + `amr-api.open-design.ai` billing preflight |
+| `▲` | Vercel | Included monthly credit, Spend Management budget, cycle total (USD) | `vercel billing usage --json`, `vercel billing budgets inspect --json` |
 
 Missing data is never invented: a window the provider did not answer renders as
 `—`, and a provider that cannot be reached keeps its last good meters and shows
@@ -194,6 +196,25 @@ The meters refresh with the 5-minute probe. Override the slot directory with
 `AI_USAGE_AMR_DIR`, the `vela` binary with `AI_USAGE_VELA_BIN`, and the API
 base URL with `AI_USAGE_AMR_API_URL`. Right-click is a no-op.
 
+### Vercel spend
+
+Vercel's CLI holds the session (`~/.local/share/com.vercel.cli/auth.json`, with
+its own refresh token), so the probe runs `vercel billing usage --json` and
+`vercel billing budgets inspect --json` and never reads the token itself. The
+chip shows `▲ ▭ ▭ $25.04`: the included monthly credit filled to what the cycle
+consumed, the team's Spend Management budget filled to the on-demand spend it
+caps, and the cycle's total bill.
+
+The tooltip lists all three windows: the credit (`$0.04 of $20.00`), the budget
+(`$0.00 of $200`), and the cycle total (`$25.04 spent`), each with its reset.
+The budget covers on-demand charges after the included credit, so it stays at
+zero until the credit is spent — it is what caps the bill, not what tracks it.
+
+Override the CLI with `AI_USAGE_VERCEL_BIN` and pin the team with
+`AI_USAGE_VERCEL_SCOPE` (passed to the CLI as `--scope`). A machine with no
+Vercel CLI or no signed-in session keeps its last good meters and reports
+`no_cli` or `no_credentials` in the tooltip.
+
 ## Install
 
 Quattro bar:
@@ -283,6 +304,8 @@ service environment for the 5-minute probe:
 #AI_USAGE_OMP_BIN=/home/you/.local/bin/omp
 #AI_USAGE_MISTRAL_MONTHLY_BUDGET=165
 #AI_USAGE_AMR_DIR=/home/you/.config/ai-usage/amr
+#AI_USAGE_VERCEL_BIN=/home/you/.local/share/fnm/aliases/default/bin/vercel
+#AI_USAGE_VERCEL_SCOPE=your-team-slug
 ```
 
 Values are literal — systemd expands nothing inside the file. The same
@@ -310,7 +333,7 @@ google
 
 `AI_USAGE_PROVIDERS_FILE` overrides that path (the tests point it at a temp
 file). With neither source set — or with a roster that names no known provider —
-all 8 providers stay active, so the default behaviour is unchanged. An unknown
+all 9 providers stay active, so the default behaviour is unchanged. An unknown
 id prints one warning line to stderr (`ai-usage: unknown provider in roster:
 <id>`, once per run) and is skipped; it never fails a probe.
 

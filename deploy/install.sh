@@ -51,6 +51,9 @@ if [[ ! -f "$ENV_FILE" ]]; then
 # Mistral monthly spend limit in USD; resets each calendar month (UTC).
 #AI_USAGE_MISTRAL_MONTHLY_BUDGET=165
 #AI_USAGE_AMR_DIR=$HOME/.config/ai-usage/amr
+# Vercel CLI for the Vercel meter; defaults to `vercel` on PATH.
+#AI_USAGE_VERCEL_BIN=$HOME/.local/share/fnm/aliases/default/bin/vercel
+#AI_USAGE_VERCEL_SCOPE=your-team-slug
 EOF
   chmod 600 "$ENV_FILE"
 fi

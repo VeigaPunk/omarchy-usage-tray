@@ -54,6 +54,16 @@ printf '%s\n' '{"reports":[],"accountsWithoutUsage":[],"disabledCredentials":[]}
 SH
 chmod +x "$TMP/bin/fake-omp"
 
+# Vercel answers like an unauthenticated CLI, so a no-roster probe never
+# reaches the host's real vercel binary or the network.
+cat >"$TMP/bin/fake-vercel" <<'SH'
+#!/usr/bin/env bash
+printf 'No existing credentials found. Please run vercel login\n' >&2
+exit 1
+SH
+chmod +x "$TMP/bin/fake-vercel"
+export AI_USAGE_VERCEL_BIN="$TMP/bin/fake-vercel"
+
 ABSENT_ROSTER="$TMP/roster-absent"
 
 # seed_cache <selected> <pid>... — every listed provider gets a usable record;
@@ -72,6 +82,7 @@ names = {
     "minimax": ("MiniMax", "M"), "google": ("Google", "g"),
     "anthropic": ("Anthropic", "A"), "omp-pass": ("omp pass", "P"),
     "mistral": ("Mistral", "ⓜ"), "amr": ("OpenDesign", "◇"),
+    "vercel": ("Vercel", "▲"),
 }
 providers = {}
 for step, spec in enumerate(specs, start=1):
@@ -172,13 +183,13 @@ visited="$(
 # --- no roster: every usable provider cycles ---------------------------------
 
 export AI_USAGE_PROVIDERS_FILE="$ABSENT_ROSTER"
-seed_cache codex codex opencode-go google anthropic minimax omp-pass mistral amr
+seed_cache codex codex opencode-go google anthropic minimax omp-pass mistral amr vercel
 err="$TMP/err-no-roster"
-visited="$(cycle_walk next 8 2>"$err")"
+visited="$(cycle_walk next 9 2>"$err")"
 [[ ! -s "$err" ]] || fail "no roster warned: $(cat "$err")"
-# PROVIDERS order over the eight usable records, wrapping back to the start.
-[[ "$visited" == "$(printf 'opencode-go\nminimax\ngoogle\nanthropic\nomp-pass\nmistral\namr\ncodex')" ]] ||
-  fail "no-roster cycle visited $(printf '%s' "$visited" | tr '\n' ' ')want 'opencode-go minimax google anthropic omp-pass mistral amr codex'"
+# PROVIDERS order over the nine usable records, wrapping back to the start.
+[[ "$visited" == "$(printf 'opencode-go\nminimax\ngoogle\nanthropic\nomp-pass\nmistral\namr\nvercel\ncodex')" ]] ||
+  fail "no-roster cycle visited $(printf '%s' "$visited" | tr '\n' ' ')want 'opencode-go minimax google anthropic omp-pass mistral amr vercel codex'"
 
 # --- unknown id warns once and is skipped ------------------------------------
 
@@ -247,10 +258,12 @@ if "$BIN" probe bogus-model >/dev/null 2>&1; then
   fail "probe accepted an unknown provider id"
 fi
 
-# No roster probes all 8 providers. Mistral reads OMP's models.yml and
-# transcripts directly, and OpenDesign reads its own sign-in slots (none in this
-# isolated HOME, so amr resolves no_login without touching the network): the
-# other 6 (five OMP-metered providers plus omp pass) make exactly one
+# No roster probes all 9 providers. Mistral reads OMP's models.yml and
+# transcripts directly, OpenDesign reads its own sign-in slots (none in this
+# isolated HOME, so amr resolves no_login without touching the network), and
+# Vercel runs the fake CLI above (unauthenticated, so vercel resolves
+# no_credentials without touching the network): the other 6 (five OMP-metered
+# providers plus omp pass) make exactly one
 # `omp usage` call each, and nothing else calls omp.
 unset AI_USAGE_PROVIDERS
 rm -f "$AI_USAGE_CACHE"
@@ -260,8 +273,8 @@ rm -f "$AI_USAGE_CACHE"
   fail "no-roster probe ran $(grep -c '^usage ' "$AI_USAGE_OMP_LOG") omp usage calls, want 6"
 [[ "$(wc -l <"$AI_USAGE_OMP_LOG")" == 6 ]] ||
   fail "no-roster probe ran omp for more than usage: $(cat "$AI_USAGE_OMP_LOG")"
-[[ "$(jq -r '.providers | length' "$AI_USAGE_CACHE")" == 8 ]] ||
-  fail "no-roster probe did not cache 8 providers"
+[[ "$(jq -r '.providers | length' "$AI_USAGE_CACHE")" == 9 ]] ||
+  fail "no-roster probe did not cache 9 providers"
 
 # --- select stays unrestricted; chip row is roster-scoped --------------------
 

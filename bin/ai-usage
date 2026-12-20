@@ -26,7 +26,7 @@ from pathlib import Path
 # so a v1 record must be re-probed.
 VERSION = 2
 # User-facing release.
-TOOL_VERSION = "1.17.0"
+TOOL_VERSION = "1.18.0"
 METER_WIDTH = 6
 TOOLTIP_METER_WIDTH = 10
 METER_FILL = "#f2f2f2"
@@ -44,6 +44,7 @@ PROVIDERS = (
     ("omp-pass", "omp pass", "P"),
     ("mistral", "Mistral", "ⓜ"),
     ("amr", "OpenDesign", "◇"),
+    ("vercel", "Vercel", "▲"),
 )
 PROVIDER_INDEX = {pid: (name, logo) for pid, name, logo in PROVIDERS}
 
@@ -51,6 +52,9 @@ PROVIDER_INDEX = {pid: (name, logo) for pid, name, logo in PROVIDERS}
 def ensure_path() -> None:
     extra = [
         str(Path.home() / ".local/bin"),
+        # The Vercel CLI is a node script installed by fnm, and the service
+        # unit's PATH does not carry fnm's default alias directory.
+        str(Path.home() / ".local/share/fnm/aliases/default/bin"),
         "/usr/local/bin",
         "/usr/bin",
     ]
@@ -2200,6 +2204,121 @@ def probe_minimax() -> dict:
     return _omp_fallback_rec("minimax") or empty_provider("minimax", "unauth", "no_omp_usage")
 
 
+# --- Vercel ------------------------------------------------------------------
+# The Vercel CLI owns the session (auth.json under com.vercel.cli, with its own
+# refresh token), so the probe runs the CLI's own JSON output instead of
+# reading or refreshing a token here. Two calls per probe: the cycle's usage,
+# then the team's Spend Management budget, which is optional (Hobby teams and
+# teams without a budget get none).
+
+VERCEL_PROVIDER = "vercel"
+VERCEL_REQUEST_TIMEOUT = 45
+
+
+def _vercel_json(args: list[str]) -> tuple[dict | None, str | None]:
+    """One `vercel <args> --json` call: (payload, bounded reason).
+
+    Reasons stay short and secret-free because they land in the cache and the
+    chip tooltip: no_cli, timeout, no_credentials, exit_<code>, no_json,
+    bad_payload.
+    """
+    exe = os.environ.get("AI_USAGE_VERCEL_BIN") or which("vercel")
+    if not exe:
+        return None, "no_cli"
+    cmd = [exe, *args, "--json"]
+    scope = (os.environ.get("AI_USAGE_VERCEL_SCOPE") or "").strip()
+    if scope:
+        cmd += ["--scope", scope]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=VERCEL_REQUEST_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    except OSError:
+        return None, "no_cli"
+    if proc.returncode:
+        err = (proc.stderr or "").lower()
+        if "credential" in err or "login" in err or "not authorized" in err:
+            return None, "no_credentials"
+        return None, f"exit_{proc.returncode}"
+    try:
+        payload = json.loads(proc.stdout) if proc.stdout and proc.stdout.strip() else None
+    except json.JSONDecodeError:
+        return None, "no_json"
+    if not isinstance(payload, dict):
+        return None, "bad_payload"
+    return payload, None
+
+
+def _empty_vercel(status: str, reason: str) -> dict:
+    rec = empty_provider(VERCEL_PROVIDER, status, reason)
+    rec["windows"] = [
+        window("credits", "Included credit", None),
+        window("budget", "Spend budget", None),
+    ]
+    return rec
+
+
+def probe_vercel() -> dict:
+    payload, failure = _vercel_json(["billing", "usage"])
+    if payload is None:
+        unauth = failure in ("no_cli", "no_credentials")
+        return _empty_vercel("unauth" if unauth else "unknown", failure or "bad_payload")
+
+    period = payload.get("period") if isinstance(payload.get("period"), dict) else {}
+    resets_at = period.get("to") if isinstance(period.get("to"), str) else None
+    credit = payload.get("creditBalance") if isinstance(payload.get("creditBalance"), dict) else {}
+    allocated = _token_plan_number(credit.get("allocated"))
+    used = _token_plan_number(credit.get("used"))
+    totals = payload.get("totals") if isinstance(payload.get("totals"), dict) else {}
+    total = _token_plan_number(totals.get("cost"))
+
+    windows: list[dict] = []
+    if allocated is not None and used is not None and float(allocated) > 0:
+        windows.append(
+            window(
+                "credits",
+                "Included credit",
+                ratio(used, allocated),
+                resets_at,
+                extra={"spent_usd": round(float(used), 4), "budget_usd": float(allocated)},
+            )
+        )
+    # The budget meters on-demand spend after the included credit, so it stays
+    # near zero until the credit is gone; it is what caps the bill.
+    budget_payload, _budget_failure = _vercel_json(["billing", "budgets", "inspect"])
+    if budget_payload is not None:
+        spend = budget_payload.get("spend") if isinstance(budget_payload.get("spend"), dict) else {}
+        budget = budget_payload.get("budget") if isinstance(budget_payload.get("budget"), dict) else {}
+        current = _token_plan_number(spend.get("currentSpend"))
+        amount = _token_plan_number(budget.get("amount"))
+        pct = as_pct(spend.get("percentUsed"))
+        if pct is None and current is not None and amount is not None:
+            pct = ratio(current, amount)
+        if amount is not None and float(amount) > 0:
+            extra = {"budget_usd": float(amount)}
+            if current is not None:
+                extra["spent_usd"] = round(float(current), 4)
+            windows.append(window("budget", "Spend budget", pct, resets_at, extra=extra))
+    # What Vercel actually bills this cycle: the plan, add-ons, and usage.
+    if total is not None:
+        windows.append(window("spend", "Cycle total", None, resets_at, extra={"spent_usd": round(float(total), 4)}))
+    if not windows:
+        return _empty_vercel("unknown", "bad_payload")
+
+    rec = {
+        "id": VERCEL_PROVIDER,
+        "name": "Vercel",
+        "logo": PROVIDER_INDEX[VERCEL_PROVIDER][1],
+        "status": "ok",
+        "windows": windows,
+        "snapshot": {"reports": 1, "accounts_without_usage": 0, "disabled_credentials": 0},
+        "measured_at": iso_now(),
+    }
+    context = payload.get("context")
+    if isinstance(context, str) and context.strip():
+        rec["plan"] = context.strip()
+    return rec
+
 
 # --- TUI ---------------------------------------------------------------------
 
@@ -2427,6 +2546,7 @@ PROBERS = {
     "omp-pass": probe_omp_pass,
     "mistral": probe_mistral,
     "amr": probe_amr,
+    "vercel": probe_vercel,
 }
 
 
@@ -2818,6 +2938,19 @@ def cmd_waybar() -> int:
             bits = [meter(None)]
         text = " ".join([pango_escape(logo), *bits])
         pcts = [as_pct(row.get("used_pct")) for row in rows]
+    elif pid == "vercel":
+        # Included credit and the spend budget are the two ceilings; the cycle
+        # total is the number Vercel bills, shown as dollars beside them.
+        credit = window_by_kind(rec, "credits") or {}
+        budget = window_by_kind(rec, "budget") or {}
+        spend = window_by_kind(rec, "spend") or {}
+        spend_bits = spend.get("extra") if isinstance(spend.get("extra"), dict) else {}
+        spent = _token_plan_number(spend_bits.get("spent_usd"))
+        bits = [meter(credit.get("used_pct")), meter(budget.get("used_pct"))]
+        if spent is not None:
+            bits.append(_usd_label(float(spent)))
+        text = " ".join([pango_escape(logo), *bits])
+        pcts = [as_pct(credit.get("used_pct")), as_pct(budget.get("used_pct"))]
     else:
         weekly = window_by_kind(rec, "weekly") or window_by_kind(rec, "monthly") or {}
         extra = extra_window(rec)
