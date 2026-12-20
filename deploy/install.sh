@@ -54,6 +54,11 @@ if [[ ! -f "$ENV_FILE" ]]; then
 # Vercel CLI for the Vercel meter; defaults to `vercel` on PATH.
 #AI_USAGE_VERCEL_BIN=$HOME/.local/share/fnm/aliases/default/bin/vercel
 #AI_USAGE_VERCEL_SCOPE=your-team-slug
+# Optional: AI Gateway key for Token Pass windows and per-model spend (defaults
+# to AI_GATEWAY_API_KEY or OMP's stored vercel-ai-gateway credential).
+#AI_USAGE_VERCEL_GATEWAY_KEY=
+#AI_USAGE_VERCEL_TOKEN=
+#AI_USAGE_VERCEL_TEAM_ID=
 EOF
   chmod 600 "$ENV_FILE"
 fi

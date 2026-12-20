@@ -4,7 +4,7 @@ Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
 omp pass, Mistral, OpenDesign, and Vercel usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.18.0** (`ai-usage --version`).
+Current release: **1.19.0** (`ai-usage --version`).
 
 Every usage meter except Mistral's, OpenDesign's, and Vercel's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
@@ -25,7 +25,8 @@ drops out of the cycle instead of rendering an invented zero.
 
 Every provider below is metered on every probe, from `omp usage --json` (or,
 for Mistral, OMP's transcripts, for OpenDesign, its account API, and for
-Vercel, the Vercel CLI), and the chip renders whichever one is selected.
+Vercel, the Vercel CLI and AI Gateway REST API), and the chip renders
+whichever one is selected.
 
 | Logo | Provider | Windows the chip shows | Source |
 |---|---|---|---|
@@ -37,7 +38,7 @@ Vercel, the Vercel CLI), and the chip renders whichever one is selected.
 | `P` | omp pass | 5-hour, weekly, hottest account | `omp usage --provider stencil --json` |
 | `ⓜ` | Mistral | API budget meter, Vibe allowance meter, month-to-date spend (USD, OMP catalog prices); without billing data, an optional monthly budget meter, full when the key OMP uses is exhausted | OMP session transcripts + `models.yml` / auth store; key verdicts and billing (`/v1/billing/budget`, `/v1/billing/subscription`) from `omp-mistral-key --check` |
 | `◇` | OpenDesign | One meter per account, filled to its binding Coding Plan window (5-hour or weekly credits); wallet balance | `ai-usage login amr` (`vela login`) + `amr-api.open-design.ai` billing preflight |
-| `▲` | Vercel | Included monthly credit, Spend Management budget, cycle total (USD) | `vercel billing usage --json`, `vercel billing budgets inspect --json` |
+| `▲` | Vercel | Included credit, Spend budget, Token Pass 5-hour + monthly, AI Gateway spend by model | Vercel CLI billing (`vercel billing usage`, `vercel billing budgets inspect`) + AI Gateway REST (`/v1/credits`, `/v1/report` with `/ai-gateway/requests/list` fallback) |
 
 Missing data is never invented: a window the provider did not answer renders as
 `—`, and a provider that cannot be reached keeps its last good meters and shows
@@ -200,20 +201,54 @@ base URL with `AI_USAGE_AMR_API_URL`. Right-click is a no-op.
 
 Vercel's CLI holds the session (`~/.local/share/com.vercel.cli/auth.json`, with
 its own refresh token), so the probe runs `vercel billing usage --json` and
-`vercel billing budgets inspect --json` and never reads the token itself. The
-chip shows `▲ ▭ ▭ $25.04`: the included monthly credit filled to what the cycle
-consumed, the team's Spend Management budget filled to the on-demand spend it
-caps, and the cycle's total bill.
+`vercel billing budgets inspect --json` for the included monthly credit, the
+team's Spend Management budget, and the cycle's total bill.
 
-The tooltip lists all three windows: the credit (`$0.04 of $20.00`), the budget
-(`$0.00 of $200`), and the cycle total (`$25.04 spent`), each with its reset.
-The budget covers on-demand charges after the included credit, so it stays at
-zero until the credit is spent — it is what caps the bill, not what tracks it.
+An AI Gateway API key unlocks the AI Gateway API. It is resolved in this order:
+`AI_USAGE_VERCEL_GATEWAY_KEY`, `AI_GATEWAY_API_KEY`, or OMP's stored
+`vercel-ai-gateway` api_key credential in `~/.omp/agent/agent.db`. The tray
+never prints or caches the key. With it, the probe calls
+`GET https://ai-gateway.vercel.sh/v1/credits`: the Token Pass 5-hour window
+(used/limit of the fixed 5-hour window, with its reset time), the Token Pass
+monthly allowance (granted minus remaining, with its reset time), and the AI
+Gateway credit balance.
 
-Override the CLI with `AI_USAGE_VERCEL_BIN` and pin the team with
-`AI_USAGE_VERCEL_SCOPE` (passed to the CLI as `--scope`). A machine with no
-Vercel CLI or no signed-in session keeps its last good meters and reports
-`no_cli` or `no_credentials` in the tooltip.
+`GET https://ai-gateway.vercel.sh/v1/report?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&group_by=model`
+returns AI Gateway spend per model: cost, request count, and tokens. When that
+endpoint is unavailable — for example HTTP 402 `insufficient_funds` with no
+positive AI Gateway credit balance, or 403 on an ineligible plan — the meter
+falls back to the team's AI Gateway requests list,
+`GET https://api.vercel.com/ai-gateway/requests/list` with the CLI token and
+team id, paginated by `nextCursor` and aggregated per model (cost, requests,
+errors, tokens). The tray reads the CLI auth file and config for this fallback
+but never prints or caches the token.
+
+The chip shows `▲` followed by a meter for the included credit, a meter for the
+Spend budget, a meter for the Token Pass 5-hour window when present, and the
+cycle total in dollars, e.g. `▲ ▭ ▭ ▭ $25.04`. The Token Pass windows also drive
+the warn/critical thresholds (`>=80%` warn, `>=95%` critical). The budget covers
+on-demand charges after the included credit, so it stays at zero until the
+credit is spent — it is what caps the bill, not what tracks it.
+
+The tooltip lists every window (`Included credit`, `Spend budget`,
+`Token Pass 5-hour`, `Token Pass month`, `Cycle total`) with its reset, then an
+`AI Gateway models` section: one line per model (capped at six) with cost,
+request count, and tokens, ending with a muted source line
+`via gateway /v1/report` or `via gateway requests list`, or
+`AI Gateway models: <reason>` when unavailable (e.g. `no_key`, `no_credits`,
+`network`). The TUI dashboard shows the same model lines after the limits
+block.
+
+Overrides: `AI_USAGE_VERCEL_GATEWAY_KEY`, `AI_GATEWAY_API_KEY`,
+`AI_USAGE_VERCEL_TOKEN`, `AI_USAGE_VERCEL_TEAM_ID`,
+`AI_USAGE_VERCEL_GATEWAY_URL` (default `https://ai-gateway.vercel.sh`),
+`AI_USAGE_VERCEL_API_URL` (default `https://api.vercel.com`),
+`AI_USAGE_VERCEL_AUTH_FILE`, `AI_USAGE_VERCEL_CONFIG_FILE`,
+`AI_USAGE_VERCEL_BIN`, and `AI_USAGE_VERCEL_SCOPE` (passed to the CLI as
+`--scope`). Missing key or endpoint failures never break the billing windows:
+the meter keeps `status ok` and shows the bounded reason in the tooltip. A
+machine with no Vercel CLI or no signed-in session keeps its last good meters
+and reports `no_cli` or `no_credentials` in the tooltip.
 
 ## Install
 
@@ -306,6 +341,13 @@ service environment for the 5-minute probe:
 #AI_USAGE_AMR_DIR=/home/you/.config/ai-usage/amr
 #AI_USAGE_VERCEL_BIN=/home/you/.local/share/fnm/aliases/default/bin/vercel
 #AI_USAGE_VERCEL_SCOPE=your-team-slug
+# Vercel AI Gateway key for Token Pass windows and per-model spend
+# (defaults to AI_GATEWAY_API_KEY or OMP's stored vercel-ai-gateway credential).
+#AI_USAGE_VERCEL_GATEWAY_KEY=
+# Vercel API token and team id for the requests-list fallback
+# (defaults to ~/.local/share/com.vercel.cli/auth.json and currentTeam).
+#AI_USAGE_VERCEL_TOKEN=
+#AI_USAGE_VERCEL_TEAM_ID=
 ```
 
 Values are literal — systemd expands nothing inside the file. The same
