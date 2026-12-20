@@ -27,7 +27,7 @@ from pathlib import Path
 # so a v1 record must be re-probed.
 VERSION = 2
 # User-facing release.
-TOOL_VERSION = "1.19.0"
+TOOL_VERSION = "1.20.0"
 METER_WIDTH = 6
 TOOLTIP_METER_WIDTH = 10
 METER_FILL = "#f2f2f2"
@@ -1802,12 +1802,20 @@ def vercel_gateway_lines(rec: dict) -> list[str]:
     if not isinstance(gw, dict) or not gw:
         return []
     models = [m for m in gw.get("models") or [] if isinstance(m, dict)]
+    lines: list[str] = []
+    balance = gw.get("balance_usd")
+    if isinstance(balance, (int, float)) and not isinstance(balance, bool):
+        credit_line = f"AI Gateway credit {'-' if balance < 0 else ''}${abs(float(balance)):.2f}"
+        total_used = gw.get("total_used_usd")
+        if isinstance(total_used, (int, float)) and not isinstance(total_used, bool):
+            credit_line += f" · {_usd_label(float(total_used))} used"
+        lines.append(credit_line)
     if not models:
-        return [f"AI Gateway models: {gw.get('error') or 'unavailable'}"]
+        return lines + [f"AI Gateway models: {gw.get('error') or 'unavailable'}"]
     cost = sum(float(m.get("cost_usd") or 0) for m in models)
     reqs = sum(int(m.get("requests") or 0) for m in models)
     tokens = sum(int(m.get("input_tokens") or 0) + int(m.get("output_tokens") or 0) for m in models)
-    lines = [f"AI Gateway models · {_usd_label(cost)} · {reqs} req · {_tokens_label(tokens)} tok"]
+    lines.append(f"AI Gateway models · {_usd_label(cost)} · {reqs} req · {_tokens_label(tokens)} tok")
     for m in models[:6]:
         lines.append(
             f"  {str(m.get('model'))[:34]:<34} {_usd_label(float(m.get('cost_usd') or 0)):>7}  "
@@ -2246,7 +2254,7 @@ def _vercel_gateway_base() -> str:
     return (os.environ.get("AI_USAGE_VERCEL_GATEWAY_URL") or "https://ai-gateway.vercel.sh").rstrip("/")
 
 
-def _vercel_gateway_number(value) -> int | float | None:
+def _vercel_gateway_number(value, allow_negative: bool = False) -> int | float | None:
     """Gateway amounts may arrive as JSON strings; normalize before parsing."""
     if isinstance(value, str):
         text = value.strip()
@@ -2256,7 +2264,14 @@ def _vercel_gateway_number(value) -> int | float | None:
             value = float(text)
         except ValueError:
             return None
-    return _token_plan_number(value)
+    if not allow_negative:
+        return _token_plan_number(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if math.isnan(number) or math.isinf(number):
+        return None
+    return int(number) if number.is_integer() else number
 
 
 def _vercel_read_json_file(path: Path) -> dict | None:
@@ -2524,16 +2539,6 @@ def probe_vercel() -> dict:
     total = _token_plan_number(totals.get("cost"))
 
     windows: list[dict] = []
-    if allocated is not None and used is not None and float(allocated) > 0:
-        windows.append(
-            window(
-                "credits",
-                "Included credit",
-                ratio(used, allocated),
-                resets_at,
-                extra={"spent_usd": round(float(used), 4), "budget_usd": float(allocated)},
-            )
-        )
     # The budget meters on-demand spend after the included credit, so it stays
     # near zero until the credit is gone; it is what caps the bill.
     budget_payload, _budget_failure = _vercel_json(["billing", "budgets", "inspect"])
@@ -2605,8 +2610,6 @@ def probe_vercel() -> dict:
     windows.extend(tp_windows)
     if spend_window is not None:
         windows.append(spend_window)
-    if not windows:
-        return _empty_vercel("unknown", "bad_payload")
 
     models: list[dict] | None = None
     source: str | None = None
@@ -2634,6 +2637,30 @@ def probe_vercel() -> dict:
             else:
                 error = rep_err or "no_auth"
 
+    gateway_spend = sum(
+        float(m.get("cost_usd") or 0) for m in (models or []) if isinstance(m, dict)
+    )
+    if allocated is not None and used is not None and float(allocated) > 0:
+        included_used = float(used) + gateway_spend
+        windows.insert(
+            0,
+            window(
+                "credits",
+                "Included credit",
+                ratio(included_used, allocated),
+                resets_at,
+                extra={
+                    "spent_usd": round(included_used, 4),
+                    "budget_usd": float(allocated),
+                    "remaining_usd": round(max(0.0, float(allocated) - included_used), 4),
+                    "platform_usd": round(float(used), 4),
+                    "gateway_usd": round(gateway_spend, 4),
+                },
+            ),
+        )
+    if not windows:
+        return _empty_vercel("unknown", "bad_payload")
+
     rec = {
         "id": VERCEL_PROVIDER,
         "name": "Vercel",
@@ -2653,7 +2680,7 @@ def probe_vercel() -> dict:
         if error is not None:
             gateway["error"] = error
         if isinstance(credits, dict):
-            balance = _vercel_gateway_number(credits.get("balance"))
+            balance = _vercel_gateway_number(credits.get("balance"), allow_negative=True)
             if balance is not None:
                 gateway["balance_usd"] = float(balance)
             total_used = _vercel_gateway_number(credits.get("total_used"))

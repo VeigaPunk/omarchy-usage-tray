@@ -4,7 +4,7 @@ Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
 omp pass, Mistral, OpenDesign, and Vercel usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.19.0** (`ai-usage --version`).
+Current release: **1.20.0** (`ai-usage --version`).
 
 Every usage meter except Mistral's, OpenDesign's, and Vercel's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
@@ -211,7 +211,7 @@ never prints or caches the key. With it, the probe calls
 `GET https://ai-gateway.vercel.sh/v1/credits`: the Token Pass 5-hour window
 (used/limit of the fixed 5-hour window, with its reset time), the Token Pass
 monthly allowance (granted minus remaining, with its reset time), and the AI
-Gateway credit balance.
+Gateway credit balance (negative balances are recorded and shown).
 
 `GET https://ai-gateway.vercel.sh/v1/report?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD&group_by=model`
 returns AI Gateway spend per model: cost, request count, and tokens. When that
@@ -230,9 +230,16 @@ the warn/critical thresholds (`>=80%` warn, `>=95%` critical). The budget covers
 on-demand charges after the included credit, so it stays at zero until the
 credit is spent — it is what caps the bill, not what tracks it.
 
+The `Included credit` window counts the cycle's platform usage plus the AI
+Gateway spend (the model costs from `/v1/report` or the requests list) and
+shows the remaining amount (`$X.XX left`).
+
 The tooltip lists every window (`Included credit`, `Spend budget`,
 `Token Pass 5-hour`, `Token Pass month`, `Cycle total`) with its reset, then an
-`AI Gateway models` section: one line per model (capped at six) with cost,
+AI Gateway block that leads with
+`AI Gateway credit <balance> · <lifetime> used` from `/v1/credits` `balance`
+and `total_used` (negative balances are recorded and shown), followed by
+`AI Gateway models`: one line per model (capped at six) with cost,
 request count, and tokens, ending with a muted source line
 `via gateway /v1/report` or `via gateway requests list`, or
 `AI Gateway models: <reason>` when unavailable (e.g. `no_key`, `no_credits`,

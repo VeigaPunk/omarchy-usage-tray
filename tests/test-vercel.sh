@@ -275,6 +275,16 @@ assert len(gw["models"]) == 2, gw
 first = gw["models"][0]
 assert first["model"] == "moonshotai/kimi-k3.1-pro", first
 assert first["cost_usd"] == 1.48, first
+credits = by_kind["credits"]
+assert abs(credits["used_pct"] - 8.85) < 0.1, credits
+extra = credits["extra"]
+assert extra["spent_usd"] == 1.77, extra
+assert extra["budget_usd"] == 20.0, extra
+assert extra["remaining_usd"] == 18.23, extra
+assert extra["platform_usd"] == 0.04, extra
+assert extra["gateway_usd"] == 1.73, extra
+assert gw["balance_usd"] == -0.119598965, gw
+assert gw["total_used_usd"] == 9.1511337884, gw
 PY
 "$BIN" waybar >"$TMP/waybar-1.json" 2>"$TMP/waybar-1.err" || fail "case-1 waybar exited $?"
 python3 - "$TMP/waybar-1.json" <<'PY'
@@ -298,6 +308,10 @@ for needle in (
     "AI Gateway models",
     "moonshotai/kimi-k3.1-pro",
     "$1.48",
+    "$1.77 of $20.00",
+    "$18.23 left",
+    "AI Gateway credit -$0.12",
+    "$9.15 used",
 ):
     assert needle in tip, (needle, tip)
 PY
@@ -330,6 +344,10 @@ assert second["model"] == "deepseek/deepseek-v4.1-flash", second
 assert second["cost_usd"] == 0.06, second
 assert second["requests"] == 2, second
 assert second["errors"] == 1, second
+credits = next(w for w in rec["windows"] if w["kind"] == "credits")
+assert abs(credits["used_pct"] - 3.0) < 0.1, credits
+assert credits["extra"]["gateway_usd"] == 0.56, credits
+assert credits["extra"]["spent_usd"] == 0.6, credits
 PY
 "$BIN" waybar >"$TMP/waybar-2.json" 2>"$TMP/waybar-2.err" || fail "case-2 waybar exited $?"
 python3 - "$TMP/waybar-2.json" <<'PY'
@@ -365,6 +383,10 @@ assert kinds == ["credits", "budget", "spend"], kinds
 gw = rec["ai_gateway"]
 error = gw.get("error")
 assert isinstance(error, str) and error and len(error) < 40, gw
+credits = next(w for w in rec["windows"] if w["kind"] == "credits")
+assert credits["used_pct"] == 0.2, credits
+assert credits["extra"]["gateway_usd"] == 0.0, credits
+assert credits["extra"]["spent_usd"] == 0.04, credits
 PY
 "$BIN" waybar >"$TMP/waybar-3.json" 2>"$TMP/waybar-3.err" || fail "case-3 waybar exited $?"
 python3 - "$TMP/waybar-3.json" "$AI_USAGE_CACHE" <<'PY'
@@ -399,6 +421,9 @@ assert rec["status"] == "ok", rec
 assert rec["ai_gateway"]["error"] == "no_key", rec["ai_gateway"]
 kinds = [w["kind"] for w in rec["windows"]]
 assert not any(k.startswith("token-pass") for k in kinds), kinds
+credits = next(w for w in rec["windows"] if w["kind"] == "credits")
+assert credits["used_pct"] == 0.2, credits
+assert "balance_usd" not in rec["ai_gateway"], rec["ai_gateway"]
 PY
 
 # --- 5: credentials resolved from OMP's DB and the CLI's files ----------------
@@ -443,6 +468,8 @@ gw = rec["ai_gateway"]
 assert gw["source"] == "requests", gw
 assert gw["models"][0]["model"] == "moonshotai/kimi-k3.1-pro", gw
 assert gw["models"][0]["cost_usd"] == 0.5, gw
+credits = next(w for w in rec["windows"] if w["kind"] == "credits")
+assert abs(credits["used_pct"] - 3.0) < 0.1, credits
 PY
 python3 - "$TMP/http.log" <<'PY'
 import sys

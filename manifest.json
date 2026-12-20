@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.veigapunk.usage-tray",
   "name": "Usage Tray",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "author": "VeigaPunk",
   "license": "MIT",
   "description": "Bar chip for Codex, OpenCode Go, MiniMax, Google, Anthropic, omp pass, Mistral, OpenDesign, and Vercel usage meters, including Vercel AI Gateway spend by model. The plugin refreshes its meters itself from omp every 5 minutes, so the chip stays current without any extra system timer.",
