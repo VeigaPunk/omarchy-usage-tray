@@ -2378,7 +2378,7 @@ def _vercel_gateway_requests(
     for _page in range(10):
         params = {"order": "desc", "since": since, "until": until, "limit": 100, "teamId": team_id}
         if cursor:
-            params["next"] = cursor
+            params["cursor"] = cursor
         url = f"{_vercel_api_base()}/ai-gateway/requests/list?{urllib.parse.urlencode(params)}"
         payload, failure = _vercel_api_get(url, token)
         if payload is None:

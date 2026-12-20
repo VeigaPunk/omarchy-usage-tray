@@ -208,7 +208,11 @@ class Handler(BaseHTTPRequestHandler):
             team = (query.get("teamId") or [""])[0]
             if token not in CLI_TOKENS or team not in TEAM_IDS:
                 return self._error(401, "unauthorized", "bad CLI token or team")
-            nxt = (query.get("next") or [None])[0]
+            # The real endpoint rejects unknown query keys: `next` is a 400,
+            # only `cursor` pages.
+            if "next" in query:
+                return self._error(400, "bad_request", "should NOT have additional property `next`")
+            nxt = (query.get("cursor") or [None])[0]
             if nxt is None:
                 return self._send(200, PAGE_1)
             if nxt == "cursor-2":
@@ -337,8 +341,8 @@ assert "requests list" in tip, tip
 PY
 [[ "$(grep -c '/ai-gateway/requests/list' "$TMP/http.log")" == 2 ]] ||
   fail "case-2 requests list did not paginate exactly twice: $(cat "$TMP/http.log")"
-grep -q 'GET /ai-gateway/requests/list?[^ ]*next=cursor-2' "$TMP/http.log" ||
-  fail "case-2 second requests page lacked next=cursor-2: $(cat "$TMP/http.log")"
+grep -q 'GET /ai-gateway/requests/list?[^ ]*cursor=cursor-2' "$TMP/http.log" ||
+  fail "case-2 second requests page lacked cursor=cursor-2: $(cat "$TMP/http.log")"
 
 # --- 3: both endpoints fail — billing windows still render --------------------
 
