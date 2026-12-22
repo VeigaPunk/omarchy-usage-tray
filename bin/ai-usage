@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import html
 import json
 import math
 import os
@@ -27,7 +30,7 @@ from pathlib import Path
 # so a v1 record must be re-probed.
 VERSION = 2
 # User-facing release.
-TOOL_VERSION = "1.20.0"
+TOOL_VERSION = "1.21.0"
 METER_WIDTH = 6
 TOOLTIP_METER_WIDTH = 10
 METER_FILL = "#f2f2f2"
@@ -35,6 +38,9 @@ METER_TRACK = "#3a3a3a"
 NBSP = "\u00a0"
 TUI_METER_WIDTH = 20
 STALE_AFTER_SEC = 20 * 60
+# `probe`/`refresh`/`login`: nothing asked for answered (1 is an error, 2 is
+# argparse's usage error). The service unit lists it in SuccessExitStatus.
+EXIT_NO_READING = 3
 
 PROVIDERS = (
     ("codex", "Codex", "C"),
@@ -138,9 +144,8 @@ def waybar_signal() -> int:
     picks that slot, so the CLI reads it back instead of assuming a number.
     """
     fallback = 11
-    path = Path(
-        os.environ.get("AI_USAGE_WAYBAR_CONFIG", Path.home() / ".config" / "waybar" / "config.jsonc")
-    )
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = Path(os.environ.get("AI_USAGE_WAYBAR_CONFIG", config_home / "waybar" / "config.jsonc"))
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -262,14 +267,6 @@ def empty_provider(pid: str, status: str, reason: str | None = None, plan: str |
     return rec
 
 
-def redact(text: str) -> str:
-    text = re.sub(r"(?i)Bearer\s+\S+", "[redacted]", text)
-    text = re.sub(r"eyJ[A-Za-z0-9_\-]+=*\.[A-Za-z0-9_\-\.]+", "[redacted]", text)
-    text = re.sub(r"sk-[A-Za-z0-9]{8,}", "[redacted]", text)
-    text = re.sub(r"(?i)Bearer\s*", "", text)
-    return text
-
-
 def ensure_dir(path: Path, mode: int = 0o700) -> None:
     path.mkdir(parents=True, exist_ok=True)
     try:
@@ -295,6 +292,25 @@ def atomic_write(path: Path, data: str, mode: int = 0o600) -> None:
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def cache_lock():
+    """Serialize load-modify-save on the cache across processes.
+
+    The timer, the Quattro service, a click, and the TUI all rewrite the whole
+    file, so an unlocked writer drops whatever landed after it read. Hold it
+    only around the file work, never across a probe: a click must not wait for
+    the network. The lock is a separate file because saving replaces the cache.
+    """
+    path = cache_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def load_cache() -> dict:
@@ -1803,6 +1819,8 @@ def vercel_gateway_lines(rec: dict) -> list[str]:
         return []
     models = [m for m in gw.get("models") or [] if isinstance(m, dict)]
     lines: list[str] = []
+    if gw.get("credits_error"):
+        lines.append(f"AI Gateway credit: {gw['credits_error']}")
     balance = gw.get("balance_usd")
     if isinstance(balance, (int, float)) and not isinstance(balance, bool):
         credit_line = f"AI Gateway credit {'-' if balance < 0 else ''}${abs(float(balance)):.2f}"
@@ -1811,7 +1829,7 @@ def vercel_gateway_lines(rec: dict) -> list[str]:
             credit_line += f" · {_usd_label(float(total_used))} used"
         lines.append(credit_line)
     if not models:
-        return lines + [f"AI Gateway models: {gw.get('error') or 'unavailable'}"]
+        return lines + [f"AI Gateway models: {gw.get('error') or 'no usage this cycle'}"]
     cost = sum(float(m.get("cost_usd") or 0) for m in models)
     reqs = sum(int(m.get("requests") or 0) for m in models)
     tokens = sum(int(m.get("input_tokens") or 0) + int(m.get("output_tokens") or 0) for m in models)
@@ -1822,7 +1840,10 @@ def vercel_gateway_lines(rec: dict) -> list[str]:
             f"{int(m.get('requests') or 0)} req  "
             f"{_tokens_label(int(m.get('input_tokens') or 0) + int(m.get('output_tokens') or 0))} tok"
         )
-    lines.append("via gateway /v1/report" if gw.get("source") == "report" else "via gateway requests list")
+    source_line = "via gateway /v1/report" if gw.get("source") == "report" else "via gateway requests list"
+    if gw.get("truncated"):
+        source_line += f" · newest {reqs} requests only, spend is higher"
+    lines.append(source_line)
     return lines
 
 
@@ -2244,6 +2265,9 @@ def probe_minimax() -> dict:
 
 VERCEL_PROVIDER = "vercel"
 VERCEL_REQUEST_TIMEOUT = 45
+# Wall-clock budget for paging the requests list; a longer list is marked
+# truncated rather than holding up the providers after it.
+VERCEL_LIST_BUDGET_SEC = 60
 
 
 def _vercel_api_base() -> str:
@@ -2387,26 +2411,29 @@ def _vercel_gateway_report(key: str, start_date: str, end_date: str) -> tuple[li
 
 def _vercel_gateway_requests(
     token: str, team_id: str, since: str, until: str
-) -> tuple[list[dict] | None, str | None]:
+) -> tuple[list[dict] | None, bool, str | None]:
+    """Every request of the cycle, newest first: (rows, truncated, reason)."""
     rows: list[dict] = []
     cursor: str | None = None
-    for _page in range(10):
+    deadline = time.monotonic() + VERCEL_LIST_BUDGET_SEC
+    while True:
         params = {"order": "desc", "since": since, "until": until, "limit": 100, "teamId": team_id}
         if cursor:
             params["cursor"] = cursor
         url = f"{_vercel_api_base()}/ai-gateway/requests/list?{urllib.parse.urlencode(params)}"
         payload, failure = _vercel_api_get(url, token)
         if payload is None:
-            return None, failure or "bad_payload"
+            return None, False, failure or "bad_payload"
         page = payload.get("requests")
         if not isinstance(page, list):
-            return None, "bad_payload"
+            return None, False, "bad_payload"
         rows.extend(item for item in page if isinstance(item, dict))
         next_cursor = payload.get("nextCursor")
         if not isinstance(next_cursor, str) or not next_cursor:
-            break
+            return rows, False, None
+        if time.monotonic() >= deadline:
+            return rows, True, None
         cursor = next_cursor
-    return rows, None
 
 
 def _vercel_gateway_models_from_report(results: list[dict]) -> list[dict]:
@@ -2573,10 +2600,11 @@ def probe_vercel() -> dict:
     # windows out.
     key = _vercel_gateway_key()
     credits: dict | None = None
+    credits_error: str | None = None
     tp: dict | None = None
     tp_windows: list[dict] = []
     if key:
-        credits, _c_err = _vercel_gateway_credits(key)
+        credits, credits_error = _vercel_gateway_credits(key)
         if isinstance(credits, dict):
             tp = credits.get("token_pass") if isinstance(credits.get("token_pass"), dict) else None
     if tp:
@@ -2614,6 +2642,7 @@ def probe_vercel() -> dict:
     models: list[dict] | None = None
     source: str | None = None
     error: str | None = None
+    truncated = False
     if not key:
         error = "no_key"
     else:
@@ -2628,7 +2657,7 @@ def probe_vercel() -> dict:
                 now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
                 since = p_from or (start_date + "T00:00:00Z")
                 until = min(now_iso, p_to) if p_to else now_iso
-                reqs, req_err = _vercel_gateway_requests(token, team, since, until)
+                reqs, truncated, req_err = _vercel_gateway_requests(token, team, since, until)
                 if reqs is not None:
                     models = _vercel_gateway_models_from_requests(reqs)
                     source = "requests"
@@ -2679,6 +2708,12 @@ def probe_vercel() -> dict:
         }
         if error is not None:
             gateway["error"] = error
+        if credits_error is not None:
+            gateway["credits_error"] = credits_error
+        if truncated:
+            # The spend above is a floor, so the credit window is one too.
+            gateway["truncated"] = True
+            rec["reason"] = "partial_usage"
         if isinstance(credits, dict):
             balance = _vercel_gateway_number(credits.get("balance"), allow_negative=True)
             if balance is not None:
@@ -2845,12 +2880,13 @@ def cmd_select(pid: str) -> int:
     if pid not in PROVIDER_INDEX:
         print(f"unknown provider: {pid}", file=sys.stderr)
         return 1
-    write_selected(pid)
-    cache = load_cache()
-    cache["selected"] = pid
-    path = cache_path()
-    if path.exists():
-        atomic_write(path, json.dumps(cache, indent=2, ensure_ascii=False) + "\n")
+    with cache_lock():
+        write_selected(pid)
+        cache = load_cache()
+        cache["selected"] = pid
+        path = cache_path()
+        if path.exists():
+            atomic_write(path, json.dumps(cache, indent=2, ensure_ascii=False) + "\n")
     poke_waybar()
     print(pid)
     return 0
@@ -2951,16 +2987,24 @@ def summarize(rec: dict) -> str:
 
 
 def cmd_probe(ids: list[str]) -> int:
-    cache = load_cache()
+    """Probe serially and save each record as it lands, so a run that is killed
+    or hangs on a late provider keeps the readings it already has."""
     targets = ids or active_provider_ids()
+    answered = False
     for pid in targets:
         rec = probe_one(pid)
-        upsert(cache, rec)
-        print(summarize(rec))
-    cache["selected"] = pick_selected(cache)
-    write_selected(cache["selected"])
-    save_cache(cache)
-    return 0
+        answered = answered or rec.get("status") == "ok"
+        with cache_lock():
+            cache = load_cache()
+            upsert(cache, rec)
+            save_cache(cache)
+        print(summarize(rec), flush=True)
+    with cache_lock():
+        cache = load_cache()
+        cache["selected"] = pick_selected(cache)
+        write_selected(cache["selected"])
+        save_cache(cache)
+    return 0 if answered else EXIT_NO_READING
 
 
 def cmd_login(pid: str) -> int:
@@ -3010,7 +3054,11 @@ def cmd_login(pid: str) -> int:
             continue
         other_user = other_prod.get("user") if isinstance(other_prod.get("user"), dict) else {}
         if other_user.get("id") == new_user_id:
+            # Take over the account's own slot: the number is its place on the chip.
             shutil.rmtree(other_dir)
+            if other_slot < slot:
+                slot_dir.rename(other_dir)
+                slot, slot_dir = other_slot, other_dir
             print(f"ai-usage: replaced slot {other_slot} (same OpenDesign account)")
     email = user.get("email")
     who = email if isinstance(email, str) and email.strip() else "account"
@@ -3049,6 +3097,15 @@ def tooltip_meter(pct, width: int = TOOLTIP_METER_WIDTH) -> str:
     filled = max(0, min(width, round_half_up(value * width / 100.0)))
     track = "━"
     return track * filled + f"<span fgalpha='30%'>{track * (width - filled)}</span>"
+
+
+def plain_text(markup: str) -> str:
+    """The same chip for a host that paints plain text, such as Quattro's bar:
+    meters become ━ for the fill and ─ for the rest, other markup drops out."""
+    text = re.sub(f"<span bgcolor='{METER_FILL}'>([^<]*)</span>", lambda m: "━" * len(m[1]), markup)
+    text = re.sub(f"<span bgcolor='{METER_TRACK}'>([^<]*)</span>", lambda m: m[1].replace(NBSP, "─"), text)
+    text = re.sub("<span fgalpha='30%'>(━*)</span>", lambda m: "─" * len(m[1]), text)
+    return html.unescape(re.sub(r"</?(?:span|b)\b[^>]*>", "", text))
 
 
 def window_by_kind(rec: dict, kind: str) -> dict | None:
@@ -3268,7 +3325,7 @@ def _anthropic_chip_pcts(rec: dict, rows: list[dict]) -> list[float | None]:
     return pcts or [None]
 
 
-def cmd_waybar() -> int:
+def cmd_waybar(plain: bool = False) -> int:
     cache = load_cache()
     pid = pick_selected(cache)
     rec = cache.get("providers", {}).get(pid)
@@ -3389,6 +3446,12 @@ def cmd_waybar() -> int:
     lines.extend(_snapshot_section(rec))
     if age is not None:
         lines.append(muted(f"updated {age_text(age)}"))
+    if plain:
+        text = plain_text(text)
+        lines = plain_text("\n".join(lines)).split("\n")
+        # Quattro centres every tooltip line; equal widths keep the columns.
+        width = max(map(len, lines))
+        lines = [line.ljust(width, NBSP) for line in lines]
     payload = {
         "text": text,
         "tooltip": "\n".join(lines),
@@ -3400,25 +3463,26 @@ def cmd_waybar() -> int:
 
 
 def cmd_cycle(direction: str) -> int:
-    cache = load_cache()
-    providers = cache.get("providers", {})
-    present = [pid for pid in active_provider_ids() if _provider_usable(providers.get(pid))]
-    if not present:
-        print("no authed providers with usage in cache")
-        return 1
-    current = pick_selected(cache)
-    if current not in present:
-        nxt = present[0]
-    else:
-        idx = present.index(current)
-        delta = -1 if direction == "prev" else 1
-        nxt = present[(idx + delta) % len(present)]
-    cache["selected"] = nxt
-    write_selected(nxt)
-    # Persist selection without bumping probe freshness.
-    path = cache_path()
-    if path.exists():
-        atomic_write(path, json.dumps(cache, indent=2, ensure_ascii=False) + "\n")
+    with cache_lock():
+        cache = load_cache()
+        providers = cache.get("providers", {})
+        present = [pid for pid in active_provider_ids() if _provider_usable(providers.get(pid))]
+        if not present:
+            print("no authed providers with usage in cache", file=sys.stderr)
+            return 1
+        current = pick_selected(cache)
+        if current not in present:
+            nxt = present[0]
+        else:
+            idx = present.index(current)
+            delta = -1 if direction == "prev" else 1
+            nxt = present[(idx + delta) % len(present)]
+        cache["selected"] = nxt
+        write_selected(nxt)
+        # Persist selection without bumping probe freshness.
+        path = cache_path()
+        if path.exists():
+            atomic_write(path, json.dumps(cache, indent=2, ensure_ascii=False) + "\n")
     poke_waybar()
     print(nxt)
     return 0
@@ -3488,7 +3552,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     probe = sub.add_parser("probe", help="fetch provider windows into cache")
     probe.add_argument("id", nargs="?", help="provider id (default: active roster)")
-    sub.add_parser("waybar", help="print Waybar JSON from cache only")
+    way = sub.add_parser("waybar", help="print Waybar JSON from cache only")
+    way.add_argument("--plain", action="store_true", help="plain text instead of Pango markup")
     cyc = sub.add_parser("cycle", help="rotate selected provider")
     cyc.add_argument("direction", nargs="?", default="next", choices=("next", "prev"))
     ident = sub.add_parser("identity", help="Waybar right-click hook; no provider cycles identities")
@@ -3518,7 +3583,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "refresh":
         return cmd_probe([])
     if args.cmd == "waybar":
-        return cmd_waybar()
+        return cmd_waybar(plain=args.plain)
     if args.cmd == "cycle":
         return cmd_cycle(args.direction)
     if args.cmd == "identity":

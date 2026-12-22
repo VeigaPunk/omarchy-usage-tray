@@ -265,7 +265,9 @@ for forbidden in (
 PY
 
 export AI_USAGE_OMP_PASS_FAIL=1
-failure_output="$("$BIN" probe omp-pass 2>&1)"
+rc=0
+failure_output="$("$BIN" probe omp-pass 2>&1)" || rc=$?
+[[ "$rc" == 3 ]] || fail "failed probe exited $rc, want 3"
 [[ "$failure_output" == *'omp-pass unknown exit_42'* ]] || fail "failed OMP probe hid its bounded error"
 [[ "$failure_output" != *synth-* ]] || fail "failed OMP probe relayed child output"
 [[ "$(wc -l <"$AI_USAGE_OMP_LOG")" == 2 ]] || fail "failed probe invoked OMP more than once"
