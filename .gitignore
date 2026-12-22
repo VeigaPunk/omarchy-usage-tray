@@ -8,3 +8,4 @@ status.json
 *.bak.*
 .xbgst/
 deploy/op.env
+.vercel
