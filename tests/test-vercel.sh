@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Vercel meter: CLI billing windows plus AI Gateway Token Pass limits and model
 # usage from local stubs — report, 402 fallback to the requests list, both
-# failing, missing key, credential files, secret hygiene, and a missing CLI.
+# failing, missing key, credential files, secret hygiene, a missing CLI, an empty
+# report, a refused credits call, and a requests list longer than ten pages.
 # Network stays on 127.0.0.1; isolated HOME / XDG + AI_USAGE_* overrides.
 set -euo pipefail
 
@@ -62,6 +63,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 port_file, log_path, report_402 = sys.argv[1], sys.argv[2], sys.argv[3]
+state = os.path.dirname(report_402)
+
+
+def flag(name):
+    return os.path.exists(os.path.join(state, name))
+
 
 GATEWAY_KEYS = {"synth-gateway-key", "synth-file-key"}
 CLI_TOKENS = {"synth-cli-token", "synth-file-token"}
@@ -191,6 +198,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/credits":
             if token not in GATEWAY_KEYS:
                 return self._error(401, "unauthorized", "bad gateway key")
+            if flag("credits-500"):
+                return self._error(500, "internal", "credits are down")
             return self._send(200, CREDITS)
         if parsed.path == "/v1/report":
             if os.path.exists(report_402):
@@ -203,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
                 or "end_date" not in query
             ):
                 return self._error(400, "bad_request", "missing report query")
-            return self._send(200, REPORT)
+            return self._send(200, {"results": []} if flag("report-empty") else REPORT)
         if parsed.path == "/ai-gateway/requests/list":
             team = (query.get("teamId") or [""])[0]
             if token not in CLI_TOKENS or team not in TEAM_IDS:
@@ -213,6 +222,10 @@ class Handler(BaseHTTPRequestHandler):
             if "next" in query:
                 return self._error(400, "bad_request", "should NOT have additional property `next`")
             nxt = (query.get("cursor") or [None])[0]
+            if flag("twelve-pages"):
+                page = int(nxt or 1)
+                following = str(page + 1) if page < 12 else None
+                return self._send(200, {"requests": PAGE_1["requests"][:1], "nextCursor": following})
             if nxt is None:
                 return self._send(200, PAGE_1)
             if nxt == "cursor-2":
@@ -246,7 +259,7 @@ export AI_USAGE_VERCEL_TOKEN="synth-cli-token"
 export AI_USAGE_VERCEL_TEAM_ID="synth-team-id"
 
 reset_case() {
-  rm -f "$AI_USAGE_CACHE" "$TMP/report-402"
+  rm -f "$AI_USAGE_CACHE" "$TMP"/{report-402,report-empty,credits-500,twelve-pages}
   : >"$TMP/http.log"
   printf 'vercel\n' >"$AI_USAGE_SELECTED"
 }
@@ -525,7 +538,56 @@ unset AI_USAGE_VERCEL_GATEWAY_KEY AI_GATEWAY_API_KEY
 unset AI_USAGE_VERCEL_TOKEN AI_USAGE_VERCEL_TEAM_ID
 rm -f "$TMP/omp-agent/agent.db"
 export AI_USAGE_VERCEL_BIN=/nonexistent
-out="$("$BIN" probe vercel 2>"$TMP/probe-7.err")" || fail "case-7 probe exited $?"
+rc=0
+out="$("$BIN" probe vercel 2>"$TMP/probe-7.err")" || rc=$?
+[[ "$rc" == 3 ]] || fail "case-7 probe exited $rc, want 3"
 [[ "$out" == "vercel unauth no_cli" ]] || fail "case-7 probe summary: $out"
+
+# --- 8: a report with no rows is zero spend, not an outage --------------------
+
+export AI_USAGE_VERCEL_BIN="$TMP/fake-vercel"
+export AI_USAGE_VERCEL_GATEWAY_KEY="synth-gateway-key"
+export AI_USAGE_VERCEL_TOKEN="synth-cli-token"
+export AI_USAGE_VERCEL_TEAM_ID="synth-team-id"
+reset_case
+touch "$TMP/report-empty"
+"$BIN" probe vercel >/dev/null || fail "case-8 probe exited $?"
+tip="$("$BIN" waybar | jq -r .tooltip)"
+[[ "$tip" == *"AI Gateway models: no usage this cycle"* && "$tip" != *unavailable* ]] ||
+  fail "case-8 empty report tooltip: $tip"
+
+# --- 9: refused credits call shows its reason ---------------------------------
+
+reset_case
+touch "$TMP/credits-500"
+"$BIN" probe vercel >/dev/null || fail "case-9 probe exited $?"
+tip="$("$BIN" waybar | jq -r .tooltip)"
+[[ "$tip" == *"AI Gateway credit: http_500"* ]] || fail "case-9 credits tooltip: $tip"
+
+# --- 10: every page counts; a list cut by the time budget says so -------------
+
+reset_case
+touch "$TMP/report-402" "$TMP/twelve-pages"
+"$BIN" probe vercel >/dev/null || fail "case-10 probe exited $?"
+jq -e '.providers.vercel | .ai_gateway.models[0].requests == 12 and .ai_gateway.models[0].cost_usd == 3.6
+  and (.ai_gateway | has("truncated") | not) and (has("reason") | not)' "$AI_USAGE_CACHE" >/dev/null ||
+  fail "case-10 lost pages: $(jq -c .providers.vercel.ai_gateway "$AI_USAGE_CACHE")"
+
+rm -f "$AI_USAGE_CACHE"
+python3 - "$BIN" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("ai_usage", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ai_usage", loader))
+loader.exec_module(mod)
+mod.VERCEL_LIST_BUDGET_SEC = 0
+assert mod.main(["probe", "vercel"]) == 0
+PY
+tip="$("$BIN" waybar | jq -r .tooltip)"
+[[ "$tip" == *partial_usage* && "$tip" == *"newest 1 requests only, spend is higher"* ]] ||
+  fail "case-10 truncated list tooltip: $tip"
 
 echo VERCEL_OK

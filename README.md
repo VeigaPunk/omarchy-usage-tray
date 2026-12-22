@@ -4,7 +4,7 @@ Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
 omp pass, Mistral, OpenDesign, and Vercel usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.20.0** (`ai-usage --version`).
+Current release: **1.21.0** (`ai-usage --version`).
 
 Every usage meter except Mistral's, OpenDesign's, and Vercel's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
@@ -243,8 +243,12 @@ and `total_used` (negative balances are recorded and shown), followed by
 request count, and tokens, ending with a muted source line
 `via gateway /v1/report` or `via gateway requests list`, or
 `AI Gateway models: <reason>` when unavailable (e.g. `no_key`, `no_credits`,
-`network`). The TUI dashboard shows the same model lines after the limits
-block.
+`network`). A cycle with no gateway requests reads `no usage this cycle`, and a
+refused credits call reads `AI Gateway credit: <reason>`. The requests list is
+paged to its end; if that takes longer than 60 seconds the source line says how
+many requests were counted and the reason reads `partial_usage`, because the
+spend and the `Included credit` figure are then lower bounds. The TUI dashboard
+shows the same model lines after the limits block.
 
 Overrides: `AI_USAGE_VERCEL_GATEWAY_KEY`, `AI_GATEWAY_API_KEY`,
 `AI_USAGE_VERCEL_TOKEN`, `AI_USAGE_VERCEL_TEAM_ID`,
@@ -270,7 +274,7 @@ the shell loads it and every 5 minutes after, writing the cache the chip
 renders, so a Quattro install needs no installer and no systemd timer. `omp`
 must be on `PATH` and signed in to the providers you want metered.
 
-Waybar on this machine. The installer edits `~/.config/waybar/` only after you run it, and it backs up the files first. It does not write under `~/.local/share/omarchy`.
+Waybar on this machine. The installer edits `~/.config/waybar/` only after you run it, and it backs up each file it changes first (the config is rewritten as plain JSON, so its comments survive only in the backup). It does not write under `~/.local/share/omarchy`.
 
 ```bash
 git clone https://github.com/VeigaPunk/omarchy-usage-tray.git
@@ -278,9 +282,13 @@ cd omarchy-usage-tray
 ./install.sh
 ```
 
-Re-run `./install.sh` from the checkout to update.
+Re-run `./install.sh` from the checkout to update; a run with nothing to change
+writes nothing. `./install.sh --dry-run` prints what a run would do, `--check`
+exits 1 when the install is missing or out of date, and `--uninstall` runs
+`./uninstall.sh`. Both scripts honour `XDG_CONFIG_HOME` for the Waybar,
+Hyprland, systemd, and `ai-usage/env` paths below.
 
-Dependencies: Python 3, `omp` on `PATH` for the meters, and either the Omarchy Quattro shell or Waybar. `vela` is needed only to sign in to OpenDesign. The Waybar install's refresh timer is a systemd user unit; Quattro needs none. No sudo.
+Dependencies: Python 3.11 or newer, `omp` on `PATH` for the meters, and either the Omarchy Quattro shell or Waybar. `vela` is needed only to sign in to OpenDesign. The Waybar install's refresh timer is a systemd user unit; Quattro needs none. No sudo.
 
 ## Remove
 
@@ -289,7 +297,7 @@ Dependencies: Python 3, `omp` on `PATH` for the meters, and either the Omarchy Q
 omarchy plugin remove io.github.veigapunk.usage-tray
 ```
 
-`./uninstall.sh` stops `ai-usage.timer`, deletes the user units, and drops the `custom/ai-usage` Waybar module and Hyprland rule. It leaves `~/.config/ai-usage/env` and the OpenDesign sign-ins in `~/.config/ai-usage/amr` alone; delete that directory to remove them. Delete the `#custom-ai-usage` rules in `~/.config/waybar/style.css` if you still want them gone. `omarchy plugin remove` disables the Quattro widget and its refresh service before deleting the checkout; the cache in `~/.cache/ai-usage/` stays until you delete it.
+`./uninstall.sh` stops `ai-usage.timer`, deletes the user units, and drops the `custom/ai-usage` Waybar module, its unedited CSS rules, and the Hyprland rule, backing up each file it changes (`--dry-run` only prints the changes). It leaves `~/.config/ai-usage/env` and the OpenDesign sign-ins in `~/.config/ai-usage/amr` alone; delete that directory to remove them. If you edited the `#custom-ai-usage` rules in `~/.config/waybar/style.css`, it leaves them for you to delete. `omarchy plugin remove` disables the Quattro widget and its refresh service before deleting the checkout; the cache in `~/.cache/ai-usage/` stays until you delete it.
 
 ## What it does
 
@@ -312,6 +320,10 @@ omarchy plugin remove io.github.veigapunk.usage-tray
 Click and scroll change the chip immediately: `cycle` signals Waybar
 itself. The 60s interval is only a safety net, so the chart can
 never sit on a stale provider.
+
+Quattro's bar paints plain text, so its widget reads `ai-usage waybar --plain`:
+the same chip and tooltip with meters drawn as `━━━───` instead of filled
+backgrounds, and the bar's urgent color at 95%.
 
 Multi-account providers report one snapshot per stored credential. The chip
 shows an average followed by the hottest account (Anthropic and OpenDesign:
@@ -336,6 +348,16 @@ rotates OpenCode Go keys per request), and OpenDesign's sign-ins live in the
 tray's own slots and are all metered at once, so there is no identity for the
 chip to flip. Right-click stays wired to `ai-usage identity next`, which prints
 `<provider>: no identity cycle configured`.
+
+## Commands
+
+`ai-usage --help` lists the subcommands. `probe` (one provider, or the whole
+roster), `refresh`, and `login` exit 0 when at least one provider they probed
+answered, 3 when none did (the printed line and the tooltip carry the reason,
+and the last good meters stay), 1 on an error, and 2 on a usage error. Each
+reading is saved as it lands, under a lock beside the cache
+(`~/.cache/ai-usage/status.json.lock`), so probes, clicks, and the TUI can run
+at the same time.
 
 ## Configuration
 
@@ -399,10 +421,14 @@ To add a provider you have just authed, add a line to
 An existing `~/.config/ai-usage/providers` must list `amr` for the chip to
 cycle to OpenDesign.
 
-## Local clone
+## Tests
 
 ```bash
-git clone https://github.com/VeigaPunk/omarchy-usage-tray.git
-cd omarchy-usage-tray
-./install.sh
+tests/run.sh              # every tests/test-*.sh, in parallel
+tests/run.sh vercel amr   # only these
+JOBS=2 tests/run.sh       # fewer at once
 ```
+
+The tests use stub CLIs, loopback servers, and temporary homes: no provider, no
+credential, and no installed file is touched. They need `jq`. CI runs the same
+command and ShellCheck on every push to `main` and every pull request.

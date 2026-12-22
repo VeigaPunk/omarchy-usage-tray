@@ -28,8 +28,8 @@ Item {
     running: true
     repeat: true
     triggeredOnStart: true
-    // Skip a tick, don't queue one: `refresh` probes the roster serially, so a
-    // slow run must not be joined by a second process writing the same cache.
+    // Skip a tick, don't queue one: `refresh` probes the roster serially, and
+    // a slow run gains nothing from a second process probing the same roster.
     onTriggered: if (!probe.running) probe.running = true
   }
 

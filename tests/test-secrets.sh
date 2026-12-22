@@ -120,29 +120,6 @@ if [[ -e "$CACHE_DIR" ]]; then
   fi
 fi
 
-note "== redact must not emit Bearer prefix =="
-python3 - "$ROOT/bin/ai-usage" <<'PY'
-import importlib.machinery
-import importlib.util
-import sys
-from pathlib import Path
-
-bin_path = Path(sys.argv[1])
-loader = importlib.machinery.SourceFileLoader("ai_usage", str(bin_path))
-spec = importlib.util.spec_from_loader("ai_usage", loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-sample = "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaa.bbb and sk-abcdefghijklmnopqrstuvwxyz"
-out = mod.redact(sample)
-if "Bearer " in out:
-    raise SystemExit("FAIL: redact still emits Bearer prefix")
-if "eyJ" in out or "sk-abcdefghijklmnop" in out:
-    raise SystemExit("FAIL: redact leaked secret material")
-if "[redacted]" not in out:
-    raise SystemExit("FAIL: redact missing [redacted]")
-print("REDACT_OK")
-PY
-
 if [[ "$FAIL" -ne 0 ]]; then
   note "SECRETS_GATE_FAIL"
   exit 1

@@ -260,8 +260,9 @@ assert_clean() { # assert_clean <label> <file>
 
 rm -f "$AI_USAGE_CACHE"
 : >"$STUB_REQUESTS_LOG"
-"$BIN" probe amr >"$TMP/probe-s1.out" 2>"$TMP/probe-s1.err" ||
-  fail "scenario-1 probe exited $?"
+rc=0
+"$BIN" probe amr >"$TMP/probe-s1.out" 2>"$TMP/probe-s1.err" || rc=$?
+[[ "$rc" == 3 ]] || fail "scenario-1 probe exited $rc, want 3"
 [[ "$(wc -l <"$STUB_REQUESTS_LOG")" == 0 ]] ||
   fail "no-slot probe hit the network ($(wc -l <"$STUB_REQUESTS_LOG") requests)"
 python3 - "$AI_USAGE_CACHE" <<'PY'
@@ -483,8 +484,9 @@ assert_clean "scenario-4 probe stdout" "$TMP/probe-s4.out"
 rm -f "$AI_USAGE_CACHE"
 rm -rf "$AI_USAGE_AMR_DIR"
 slot 4 vela_ctrl_expired_d
-"$BIN" probe amr >"$TMP/probe-s5.out" 2>"$TMP/probe-s5.err" ||
-  fail "scenario-5 probe exited $?"
+rc=0
+"$BIN" probe amr >"$TMP/probe-s5.out" 2>"$TMP/probe-s5.err" || rc=$?
+[[ "$rc" == 3 ]] || fail "scenario-5 probe exited $rc, want 3"
 python3 - "$AI_USAGE_CACHE" <<'PY'
 import json
 import sys
@@ -503,8 +505,9 @@ slot 2 vela_ctrl_plus_b
   fail "scenario-5 keep-good probe exited $?"
 rm -rf "$AI_USAGE_AMR_DIR"
 slot 4 vela_ctrl_expired_d
-"$BIN" probe amr >"$TMP/probe-s5c.out" 2>"$TMP/probe-s5c.err" ||
-  fail "scenario-5 re-probe exited $?"
+rc=0
+"$BIN" probe amr >"$TMP/probe-s5c.out" 2>"$TMP/probe-s5c.err" || rc=$?
+[[ "$rc" == 3 ]] || fail "scenario-5 re-probe exited $rc, want 3"
 python3 - "$AI_USAGE_CACHE" <<'PY'
 import json
 import sys
@@ -523,9 +526,10 @@ slot 1 vela_ctrl_go_a
 slot 2 vela_ctrl_plus_b
 closed_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 : >"$STUB_REQUESTS_LOG"
+rc=0
 AI_USAGE_AMR_API_URL="http://127.0.0.1:$closed_port" "$BIN" probe amr \
-  >"$TMP/probe-s6.out" 2>"$TMP/probe-s6.err" ||
-  fail "scenario-6 probe exited $?"
+  >"$TMP/probe-s6.out" 2>"$TMP/probe-s6.err" || rc=$?
+[[ "$rc" == 3 ]] || fail "scenario-6 probe exited $rc, want 3"
 python3 - "$AI_USAGE_CACHE" <<'PY'
 import json
 import sys
@@ -613,10 +617,17 @@ grep -q 'signed in as slot 2' "$TMP/login-2.out" ||
 FAKE_VELA_MODE=ok FAKE_VELA_USER=user-u1 FAKE_VELA_KEY=vela_ctrl_go_a \
   "$BIN" login amr >"$TMP/login-3.out" 2>"$TMP/login-3.err" ||
   fail "re-login exited $?"
-[[ -d "$AI_USAGE_AMR_DIR/3" ]] || fail "slot 3 missing after the re-login"
-[[ ! -e "$AI_USAGE_AMR_DIR/1" ]] || fail "re-login left the replaced slot 1 behind"
+[[ -f "$AI_USAGE_AMR_DIR/1/config.json" ]] || fail "re-login moved the account off slot 1"
+[[ ! -e "$AI_USAGE_AMR_DIR/3" ]] || fail "re-login left its staging slot 3 behind"
 grep -q 'replaced slot 1' "$TMP/login-3.out" ||
   fail "re-login stdout: $(cat "$TMP/login-3.out")"
+grep -q 'signed in as slot 1' "$TMP/login-3.out" ||
+  fail "re-login stdout: $(cat "$TMP/login-3.out")"
+
+rc=0
+FAKE_VELA_MODE=ok FAKE_VELA_USER=user-u1 FAKE_VELA_KEY=vela_ctrl_go_a AI_USAGE_AMR_API_URL="http://127.0.0.1:$closed_port" \
+  "$BIN" login amr >"$TMP/login-offline.out" 2>"$TMP/login-offline.err" || rc=$?
+[[ "$rc" == 3 ]] || fail "login whose probe got no reading exited $rc, want 3"
 
 if FAKE_VELA_MODE=fail FAKE_VELA_USER=user-bad FAKE_VELA_KEY=vela_ctrl_go_a \
   "$BIN" login amr >"$TMP/login-fail.out" 2>"$TMP/login-fail.err"; then
@@ -624,7 +635,7 @@ if FAKE_VELA_MODE=fail FAKE_VELA_USER=user-bad FAKE_VELA_KEY=vela_ctrl_go_a \
 fi
 grep -q 'did not complete' "$TMP/login-fail.err" ||
   fail "failed login stderr: $(cat "$TMP/login-fail.err")"
-[[ ! -e "$AI_USAGE_AMR_DIR/4" ]] || fail "failed login left slot 4 behind"
+[[ ! -e "$AI_USAGE_AMR_DIR/3" ]] || fail "failed login left slot 4 behind"
 
 if FAKE_VELA_MODE=nokey FAKE_VELA_USER=user-nokey FAKE_VELA_KEY=vela_ctrl_go_a \
   "$BIN" login amr >"$TMP/login-nokey.out" 2>"$TMP/login-nokey.err"; then
@@ -632,7 +643,7 @@ if FAKE_VELA_MODE=nokey FAKE_VELA_USER=user-nokey FAKE_VELA_KEY=vela_ctrl_go_a \
 fi
 grep -q 'did not complete' "$TMP/login-nokey.err" ||
   fail "keyless login stderr: $(cat "$TMP/login-nokey.err")"
-[[ ! -e "$AI_USAGE_AMR_DIR/4" ]] || fail "keyless login left slot 4 behind"
+[[ ! -e "$AI_USAGE_AMR_DIR/3" ]] || fail "keyless login left slot 4 behind"
 
 if AI_USAGE_VELA_BIN="$TMP/does-not-exist" \
   "$BIN" login amr >"$TMP/login-missing.out" 2>"$TMP/login-missing.err"; then
@@ -640,7 +651,7 @@ if AI_USAGE_VELA_BIN="$TMP/does-not-exist" \
 fi
 grep -q '@powerformer/vela-cli' "$TMP/login-missing.err" ||
   fail "missing-vela stderr: $(cat "$TMP/login-missing.err")"
-[[ ! -e "$AI_USAGE_AMR_DIR/4" ]] || fail "missing-vela login created a slot dir"
+[[ ! -e "$AI_USAGE_AMR_DIR/3" ]] || fail "missing-vela login created a slot dir"
 
 "$BIN" validate >/dev/null || fail "scenario-8 cache failed validation"
 

@@ -8,7 +8,7 @@ self="${BASH_SOURCE[0]:-}"
 if [[ -n "$self" && -f "$self" ]]; then
   here="$(cd "$(dirname "$self")" && pwd)"
   if [[ -x "$here/bin/ai-usage" && -f "$here/deploy/install.sh" ]]; then
-    exec bash "$here/deploy/install.sh"
+    exec bash "$here/deploy/install.sh" "$@"
   fi
 fi
 

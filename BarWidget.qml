@@ -16,10 +16,13 @@ BarWidget {
   }
 
   property string chip: "usage"
+  property string tooltip: "Usage"
+  property bool critical: false
 
   // This plugin's own singleton service (Service.qml) when a trusted bar hosts
   // the widget; a replacement bar injects a service-less facade, so this is
-  // null there and the fallback timer below stays the only refresh trigger.
+  // null there and the fallback timer below stays the only re-render trigger.
+  // The shell runs the service, and so the probes, whichever bar is in use.
   readonly property var usageService: root.bar?.shell?.serviceFor?.(root.moduleName) ?? null
 
   readonly property bool opened: false
@@ -43,7 +46,8 @@ BarWidget {
 
   Process {
     id: probe
-    command: [root.tool, "waybar"]
+    // The bar paints labels and tooltips as plain text, not Pango markup.
+    command: [root.tool, "waybar", "--plain"]
     running: true
     stdout: StdioCollector {
       onStreamFinished: {
@@ -52,6 +56,8 @@ BarWidget {
           const parsed = JSON.parse(line)
           if (parsed.text)
             root.chip = parsed.text
+          root.tooltip = parsed.tooltip || "Usage"
+          root.critical = (parsed.class || []).includes("critical")
         } catch (error) {
         }
       }
@@ -81,7 +87,8 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.chip
-    tooltipText: "Usage"
+    tooltipText: root.tooltip
+    active: root.critical
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton)
         root.run(["identity", "next"])

@@ -40,7 +40,9 @@ chmod +x "$HOME/.local/bin/omp"
 
 # --- no key configured --------------------------------------------------------
 
-out="$("$BIN" probe mistral)"
+rc=0
+out="$("$BIN" probe mistral)" || rc=$?
+[[ "$rc" == 3 ]] || fail "missing key exited $rc, want 3"
 [[ "$out" == 'mistral unauth no_credentials' ]] || fail "missing key printed: $out"
 
 # --- key pinned in models.yml (command form; never executed) ------------------

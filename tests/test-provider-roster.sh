@@ -239,7 +239,10 @@ export AI_USAGE_PROVIDERS_FILE="$ABSENT_ROSTER"
 rm -f "$AI_USAGE_CACHE"
 : >"$AI_USAGE_OMP_LOG"
 err="$TMP/err-probe"
-out="$("$BIN" probe 2>"$err")"
+# The stub reports no accounts, so every probe here ends without a reading (3).
+rc=0
+out="$("$BIN" probe 2>"$err")" || rc=$?
+[[ "$rc" == 3 ]] || fail "roster probe without a reading exited $rc, want 3"
 [[ ! -s "$err" ]] || fail "clean roster probe warned: $(cat "$err")"
 probed="$(printf '%s\n' "$out" | awk '{print $1}' | tr '\n' ' ')"
 [[ "$probed" == "codex opencode-go " ]] || fail "roster probe printed: $probed"
@@ -250,7 +253,9 @@ cached="$(jq -r '.providers | keys | join(" ")' "$AI_USAGE_CACHE")"
 
 # An explicit id is unrestricted: google is off-roster but still probed on demand.
 : >"$AI_USAGE_OMP_LOG"
-out="$("$BIN" probe google)"
+rc=0
+out="$("$BIN" probe google)" || rc=$?
+[[ "$rc" == 3 ]] || fail "explicit probe without a reading exited $rc, want 3"
 [[ "$out" == google* ]] || fail "explicit off-roster probe printed: $out"
 [[ "$(cat "$AI_USAGE_OMP_LOG")" == 'usage --provider google-antigravity --json' ]] ||
   fail "explicit off-roster probe queried omp with: $(cat "$AI_USAGE_OMP_LOG")"
@@ -268,7 +273,9 @@ fi
 unset AI_USAGE_PROVIDERS
 rm -f "$AI_USAGE_CACHE"
 : >"$AI_USAGE_OMP_LOG"
-"$BIN" probe >/dev/null
+rc=0
+"$BIN" probe >/dev/null || rc=$?
+[[ "$rc" == 3 ]] || fail "no-roster probe without a reading exited $rc, want 3"
 [[ "$(grep -c '^usage ' "$AI_USAGE_OMP_LOG")" == 6 ]] ||
   fail "no-roster probe ran $(grep -c '^usage ' "$AI_USAGE_OMP_LOG") omp usage calls, want 6"
 [[ "$(wc -l <"$AI_USAGE_OMP_LOG")" == 6 ]] ||

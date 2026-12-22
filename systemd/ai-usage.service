@@ -3,8 +3,12 @@ Description=Probe AI CLI usage limits into cache
 
 [Service]
 Type=oneshot
-TimeoutStartSec=180
+# Every provider hanging to its own timeout adds up to about 6 minutes, plus
+# 30 s per OpenDesign account.
+TimeoutStartSec=600
+# 3: no provider answered (offline, or none signed in); the chip shows why.
+SuccessExitStatus=3
 Nice=10
 Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin
-EnvironmentFile=-%h/.config/ai-usage/env
+EnvironmentFile=-%E/ai-usage/env
 ExecStart=%h/.local/bin/ai-usage refresh

@@ -221,7 +221,9 @@ for forbidden in ("synth-google", "googleapis"):
 PY
 
 export AI_USAGE_GOOGLE_FAIL=1
-failure_output="$("$BIN" probe google 2>&1)"
+rc=0
+failure_output="$("$BIN" probe google 2>&1)" || rc=$?
+[[ "$rc" == 3 ]] || fail "failed probe exited $rc, want 3"
 [[ "$failure_output" == *'google unknown exit_42'* ]] || fail "failed OMP probe hid its bounded error"
 [[ "$failure_output" != *synth-* ]] || fail "failed OMP probe relayed child output"
 [[ "$(wc -l <"$AI_USAGE_OMP_LOG")" == 2 ]] || fail "failed probe invoked OMP more than once"

@@ -142,4 +142,30 @@ if "ok" in payload.get("class", []):
 print("UNAUTH_DASH_OK")
 PY
 
+# Quattro's bar paints plain text, so --plain carries no markup or entities.
+python3 - "$AI_USAGE_CACHE" <<'PY'
+import json
+import sys
+
+window = {"kind": "weekly", "label": "Weekly", "used_pct": 50}
+special = {"kind": "special", "label": "Hottest", "used_pct": 100}
+rec = {"id": "codex", "name": "R&D <Codex>", "logo": "C", "status": "ok", "windows": [window, special]}
+cache = {"version": 2, "updated_at": "2026-01-01T00:00:00Z", "selected": "codex", "providers": {"codex": rec}}
+json.dump(cache, open(sys.argv[1], "w", encoding="utf-8"))
+PY
+printf 'codex\n' >"$AI_USAGE_SELECTED"
+"$BIN" waybar --plain | python3 -c '
+import json
+import sys
+
+payload = json.load(sys.stdin)
+assert payload["text"] == "C ━━━─── ━━━━━━", payload
+lines = payload["tooltip"].splitlines()
+assert lines[0].strip() == "R&D <Codex>", lines
+assert len({len(line) for line in lines}) == 1, lines
+assert "Weekly   ━━━━━─────  50%" in payload["tooltip"], lines
+assert "span" not in payload["tooltip"], lines
+assert "critical" in payload["class"], payload
+'
+
 echo "WAYBAR_JSON_OK"
