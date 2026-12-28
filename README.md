@@ -4,7 +4,7 @@ Waybar chip for Omarchy: Codex, OpenCode Go, MiniMax, Google, Anthropic,
 omp pass, Mistral, OpenDesign, and Vercel usage.
 Left-click or scroll to cycle providers; right-click is a no-op.
 
-Current release: **1.20.0** (`ai-usage --version`).
+Current release: **1.21.0** (`ai-usage --version`).
 
 Every usage meter except Mistral's, OpenDesign's, and Vercel's comes from
 `omp usage --provider <id> --json` — the native CLIs (such as codex) are not
@@ -256,6 +256,31 @@ Overrides: `AI_USAGE_VERCEL_GATEWAY_KEY`, `AI_GATEWAY_API_KEY`,
 the meter keeps `status ok` and shows the bounded reason in the tooltip. A
 machine with no Vercel CLI or no signed-in session keeps its last good meters
 and reports `no_cli` or `no_credentials` in the tooltip.
+
+## Android app
+
+[Usage Bar](https://github.com/VeigaPunk/usage-bar-apk) shows the same meters on a phone. Pair it once:
+
+```bash
+ai-usage pair
+```
+
+`pair` prints a link (and a QR code when `qrencode` is installed) for the app's
+Sources screen, and enables the user service `ai-usage-phone.service`, which
+serves the cache over HTTPS on port 8377. If the phone cannot connect, open the
+port: `sudo ufw allow 8377/tcp`. Nothing listens until you run `pair`.
+
+- The endpoint is read-only and serves one document, `/v1/status`: the usage
+  cache and the roster. No credential leaves the machine.
+- The certificate is self-signed; the link carries its SHA-256 and the app
+  accepts no other. Every request needs the token from the link, so treat the
+  link like a password. Both live in `~/.config/ai-usage/phone` (0600).
+- The link lists every address of the machine, so a phone on the same Tailscale
+  network can read it from anywhere.
+- `ai-usage unpair` stops the service, deletes the token, and revokes every
+  phone. `ai-usage serve` runs the endpoint in the foreground instead.
+
+Overrides: `AI_USAGE_PHONE_PORT` and `AI_USAGE_PHONE_DIR`. Needs `openssl`.
 
 ## Install
 
