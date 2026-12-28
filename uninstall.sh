@@ -9,10 +9,6 @@ LINK="${HOME}/.local/bin/ai-usage"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 systemctl --user disable --now ai-usage.timer >/dev/null 2>&1 || true
-# The phone link serves from this checkout: drop it and its access token too.
-if [[ -x "$BIN" ]]; then
-  "$BIN" unpair >/dev/null 2>&1 || true
-fi
 rm -f "$UNIT_DIR/ai-usage.service" "$UNIT_DIR/ai-usage.timer"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
